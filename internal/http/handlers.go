@@ -385,23 +385,44 @@ func (h *Handlers) StartHeartbeatMonitor(ctx context.Context) {
 
 	idleTimeout := 10 * time.Minute
 
+	type idleSessionInfo struct {
+		ID        string
+		SandboxID string
+		Namespace string
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			h.sessionsMu.Lock()
+			var idleSessions []idleSessionInfo
+
+			h.sessionsMu.RLock()
 			for _, session := range h.sessions {
 				if session.Status == "running" && time.Since(session.LastHeartbeat) > idleTimeout {
-					err := h.SetSandboxOperatingMode(ctx, session.SandboxID, session.Namespace, sandboxv1beta1.SandboxOperatingModeSuspended)
-					if err != nil {
-						slog.Error("failed to suspend sandbox", "sandbox_id", session.SandboxID, "error", err)
-					} else {
-						session.Status = "suspended"
-					}
+					idleSessions = append(idleSessions, idleSessionInfo{
+						ID:        session.ID,
+						SandboxID: session.SandboxID,
+						Namespace: session.Namespace,
+					})
 				}
 			}
-			h.sessionsMu.Unlock()
+			h.sessionsMu.RUnlock()
+
+			for _, is := range idleSessions {
+				err := h.SetSandboxOperatingMode(ctx, is.SandboxID, is.Namespace, sandboxv1beta1.SandboxOperatingModeSuspended)
+				if err != nil {
+					slog.Error("failed to suspend sandbox", "sandbox_id", is.SandboxID, "error", err)
+					continue
+				}
+
+				h.sessionsMu.Lock()
+				if session, exists := h.sessions[is.ID]; exists {
+					session.Status = "suspended"
+				}
+				h.sessionsMu.Unlock()
+			}
 		}
 	}
 }
