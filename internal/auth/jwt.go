@@ -25,7 +25,7 @@ func GenerateToken(userID, username string, secret []byte, expiry time.Duration)
 		},
 	}
 
-	token := jwt.NewWithClaims(jwt.SigningMethodES256, claims)
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 	signed, err := token.SignedString(secret)
 	if err != nil {
 		return "", fmt.Errorf("Error signing JWT Token, confirm that the JWT Secret is present and accessible: %v", err)
