@@ -2,24 +2,55 @@
 package http
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/mmjsmohit/amiable/internal/auth"
 	"github.com/mmjsmohit/amiable/internal/config"
 	"github.com/mmjsmohit/amiable/internal/database"
 	sqlcgen "github.com/mmjsmohit/amiable/internal/database/sqlc"
+	"k8s.io/apimachinery/pkg/types"
+	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
+	"sigs.k8s.io/agent-sandbox/clients/go/sandbox"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-type Handlers struct {
-	store  *database.Store
-	config *config.Config
+type Session struct {
+	ID            string    `json:"session_id"`
+	SandboxID     string    `json:"sandbox_id"`
+	ClaimName     string    `json:"claim_name"`
+	Namespace     string    `json:"namespace"`
+	LastHeartbeat time.Time `json:"last_heartbeat"`
+	Status        string    `json:"status"` // "running", "suspended"
 }
 
-func NewHandlers(store *database.Store, cfg *config.Config) *Handlers {
-	return &Handlers{store: store, config: cfg}
+type Handlers struct {
+	store         *database.Store
+	config        *config.Config
+	k8sClient     client.Client
+	sandboxClient *sandbox.Client
+	sessions      map[string]*Session
+	sessionsMu    sync.RWMutex
+}
+
+func NewHandlers(
+	store *database.Store,
+	cfg *config.Config,
+	k8sClient client.Client,
+	sandboxClient *sandbox.Client,
+) *Handlers {
+	return &Handlers{
+		store:         store,
+		config:        cfg,
+		k8sClient:     k8sClient,
+		sandboxClient: sandboxClient,
+		sessions:      make(map[string]*Session),
+	}
 }
 
 func (h *Handlers) SignUp(w http.ResponseWriter, r *http.Request) {
@@ -133,12 +164,41 @@ func (h *Handlers) CreateProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 2. Claim a sandbox from the warm pool
+	resp := map[string]any{
+		"project": project,
+	}
+
+	// 2. Claim a sandbox from the warm pool and create session mapping if client exists
+	if h.sandboxClient != nil {
+		sb, err := h.sandboxClient.CreateSandbox(r.Context(), h.config.WarmpoolName, h.config.Namespace)
+		if err != nil {
+			slog.Error("failed to create sandbox", "error", err)
+			http.Error(w, `{"error":"failed to provision sandbox"}`, http.StatusInternalServerError)
+			return
+		}
+
+		sessionID := fmt.Sprintf("sess-%d", time.Now().UnixNano())
+		session := &Session{
+			ID:            sessionID,
+			SandboxID:     sb.SandboxName(),
+			ClaimName:     sb.ClaimName(),
+			Namespace:     h.config.Namespace,
+			LastHeartbeat: time.Now(),
+			Status:        "running",
+		}
+
+		h.sessionsMu.Lock()
+		h.sessions[sessionID] = session
+		h.sessionsMu.Unlock()
+
+		resp["session_id"] = session.ID
+		resp["sandbox_id"] = session.SandboxID
+		resp["gateway_url"] = h.config.GatewayURL
+	}
+
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
-	json.NewEncoder(w).Encode(map[string]any{
-		"project": project,
-	})
+	json.NewEncoder(w).Encode(resp)
 }
 
 func (h *Handlers) ListProjects(w http.ResponseWriter, r *http.Request) {
@@ -176,4 +236,172 @@ func (h *Handlers) GetProject(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(project)
+}
+
+// POST /api/sessions - Claims a sandbox from the warm pool
+func (h *Handlers) CreateSession(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
+		return
+	}
+
+	if h.sandboxClient == nil {
+		http.Error(w, `{"error":"sandbox client not initialized"}`, http.StatusInternalServerError)
+		return
+	}
+
+	ctx := r.Context()
+	sb, err := h.sandboxClient.CreateSandbox(ctx, h.config.WarmpoolName, h.config.Namespace)
+	if err != nil {
+		slog.Error("failed to create sandbox", "error", err)
+		http.Error(w, fmt.Sprintf(`{"error":"failed to provision sandbox: %s"}`, err.Error()), http.StatusInternalServerError)
+		return
+	}
+
+	sessionID := fmt.Sprintf("sess-%d", time.Now().UnixNano())
+	session := &Session{
+		ID:            sessionID,
+		SandboxID:     sb.SandboxName(),
+		ClaimName:     sb.ClaimName(),
+		Namespace:     h.config.Namespace,
+		LastHeartbeat: time.Now(),
+		Status:        "running",
+	}
+
+	h.sessionsMu.Lock()
+	h.sessions[sessionID] = session
+	h.sessionsMu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	json.NewEncoder(w).Encode(map[string]string{
+		"session_id":  session.ID,
+		"sandbox_id":  session.SandboxID,
+		"gateway_url": h.config.GatewayURL,
+	})
+}
+
+// POST /api/sessions/heartbeat - Updates the last active timestamp
+func (h *Handlers) SessionHeartbeat(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
+		return
+	}
+
+	h.sessionsMu.Lock()
+	session, exists := h.sessions[req.SessionID]
+	if exists {
+		session.LastHeartbeat = time.Now()
+	}
+	h.sessionsMu.Unlock()
+
+	if !exists {
+		http.Error(w, `{"error":"session not found"}`, http.StatusNotFound)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	w.Write([]byte(`{"status":"ok"}`))
+}
+
+// POST /api/sessions/resume - Resumes a suspended sandbox
+func (h *Handlers) ResumeSession(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
+		return
+	}
+
+	h.sessionsMu.RLock()
+	session, exists := h.sessions[req.SessionID]
+	h.sessionsMu.RUnlock()
+
+	if !exists {
+		http.Error(w, `{"error":"session not found"}`, http.StatusNotFound)
+		return
+	}
+
+	ctx := r.Context()
+	err := h.SetSandboxOperatingMode(ctx, session.SandboxID, session.Namespace, sandboxv1beta1.SandboxOperatingModeRunning)
+	if err != nil {
+		slog.Error("failed to resume sandbox", "sandbox_id", session.SandboxID, "error", err)
+		http.Error(w, fmt.Sprintf(`{"error":"failed to resume sandbox: %s"}`, err.Error()), http.StatusInternalServerError)
+		return
+	}
+
+	h.sessionsMu.Lock()
+	session.Status = "running"
+	session.LastHeartbeat = time.Now()
+	h.sessionsMu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	w.Write([]byte(`{"status":"resumed"}`))
+}
+
+// Helper to patch the Sandbox operatingMode
+func (h *Handlers) SetSandboxOperatingMode(
+	ctx context.Context,
+	name, namespace string,
+	mode sandboxv1beta1.SandboxOperatingMode,
+) error {
+	sb := &sandboxv1beta1.Sandbox{}
+	err := h.k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: namespace}, sb)
+	if err != nil {
+		return fmt.Errorf("failed to get sandbox: %w", err)
+	}
+
+	patch := client.MergeFrom(sb.DeepCopy())
+	sb.Spec.OperatingMode = mode
+
+	err = h.k8sClient.Patch(ctx, sb, patch)
+	if err != nil {
+		return fmt.Errorf("failed to patch sandbox operatingMode to %s: %w", mode, err)
+	}
+
+	return nil
+}
+
+// StartHeartbeatMonitor runs a background worker to monitor heartbeats and suspend idle sandboxes
+func (h *Handlers) StartHeartbeatMonitor(ctx context.Context) {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+
+	idleTimeout := 10 * time.Minute
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			h.sessionsMu.Lock()
+			for _, session := range h.sessions {
+				if session.Status == "running" && time.Since(session.LastHeartbeat) > idleTimeout {
+					err := h.SetSandboxOperatingMode(ctx, session.SandboxID, session.Namespace, sandboxv1beta1.SandboxOperatingModeSuspended)
+					if err != nil {
+						slog.Error("failed to suspend sandbox", "sandbox_id", session.SandboxID, "error", err)
+					} else {
+						session.Status = "suspended"
+					}
+				}
+			}
+			h.sessionsMu.Unlock()
+		}
+	}
 }
