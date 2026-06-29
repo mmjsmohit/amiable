@@ -10,5 +10,9 @@ lint:
 generate:
 	sqlc generate
 migrate:
+	migrate -database "$(DATABASE_URL)" -path internal/database/migrations up
+docker-build-be-secondary:
+	docker build --no-cache --platform linux/amd64 -t mmjsmohit/react-agent-runner:latest -f deployments/docker/secondary-backend/Dockerfile .
 
-docker-build:
+docker-build-router:
+	docker build --no-cache --platform linux/amd64 -t mmjsmohit/sandbox-router:latest -f deployments/docker/sandbox-router/Dockerfile .

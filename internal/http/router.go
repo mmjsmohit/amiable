@@ -1,17 +1,34 @@
+// internal/http/router.go
 package http
 
-import "net/http"
+import (
+	"net/http"
 
-func NewRouter(h *Handlers) http.Handler {
+	"github.com/mmjsmohit/amiable/internal/middleware"
+)
+
+func NewRouter(h *Handlers, jwtSecret []byte) http.Handler {
 	mux := http.NewServeMux()
 
+	// Public routes
 	mux.HandleFunc("POST /api/v1/signup", h.SignUp)
 	mux.HandleFunc("POST /api/v1/signin", h.SignIn)
 
-	mux.HandleFunc("POST /api/v1/projects", h.CreateProjects)
-	mux.HandleFunc("GET /api/v1/projects", h.ListProjects)
+	// auth routes
+	protected := http.NewServeMux()
+	protected.HandleFunc("POST /api/v1/projects", h.CreateProject)
+	protected.HandleFunc("GET /api/v1/projects", h.ListProjects)
+	protected.HandleFunc("GET /api/v1/projects/{projectId}", h.GetProject)
 
-	mux.HandleFunc("GET /api/v1/projects/{projectId}", h.CreateProject)
+	// Add auth middleware
+	mux.Handle("/api/v1/projects", middleware.Auth(jwtSecret)(protected))
+	mux.Handle("/api/v1/projects/", middleware.Auth(jwtSecret)(protected))
+
+	// Health check (no auth)
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("OK"))
+	})
 
 	return mux
 }

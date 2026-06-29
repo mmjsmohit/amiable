@@ -1,0 +1,11 @@
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxWarmPool
+metadata:
+  name: react-agent-warm-pool
+  namespace: default
+spec:
+  replicas: 2 # Number of pre-warmed sandbox pods to keep ready
+  sandboxTemplateRef:
+    name: react-agent-template
+  updateStrategy:
+    type: OnReplenish # Replace stale pods when they are claimed or manually deleted

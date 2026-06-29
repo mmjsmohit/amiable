@@ -1,0 +1,46 @@
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxTemplate
+metadata:
+  name: react-agent-template
+  namespace: default
+spec:
+  # Automatically generate NetworkPolicies restricting ingress traffic only to the Sandbox Router
+  networkPolicyManagement: Managed
+  # Allow the claims to inject specific environment variables (like tenant IDs or API keys)
+  envVarsInjectionPolicy: Allowed
+  # Allow the claims to specify or override volume structures
+  volumeClaimTemplatesPolicy: Allowed
+  # Automatically generate a headless Service for each Sandbox pod (important for DNS-based routing)
+  service: true
+
+  volumeClaimTemplates:
+    - metadata:
+        name: workspace
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 5Gi
+
+  podTemplate:
+    spec:
+      containers:
+        - name: react-agent
+          image: mmjsmohit/react-agent-runner:latest # Holds Node.js, Go agent binary, npm
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 5000
+              name: agent-api
+            - containerPort: 3000
+              name: react-preview
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+          resources:
+            requests:
+              cpu: "200m"
+              memory: "512Mi"
+            limits:
+              cpu: "800m"
+              memory: "1Gi"
