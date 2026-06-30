@@ -17,11 +17,13 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
 	"sigs.k8s.io/agent-sandbox/clients/go/sandbox"
+	extensionsv1beta1 "sigs.k8s.io/agent-sandbox/extensions/api/v1beta1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 type Session struct {
 	ID            string    `json:"session_id"`
+	ProjectID     string    `json:"project_id"`
 	SandboxID     string    `json:"sandbox_id"`
 	ClaimName     string    `json:"claim_name"`
 	Namespace     string    `json:"namespace"`
@@ -180,6 +182,7 @@ func (h *Handlers) CreateProject(w http.ResponseWriter, r *http.Request) {
 		sessionID := fmt.Sprintf("sess-%d", time.Now().UnixNano())
 		session := &Session{
 			ID:            sessionID,
+			ProjectID:     project.ID,
 			SandboxID:     sb.SandboxName(),
 			ClaimName:     sb.ClaimName(),
 			Namespace:     h.config.Namespace,
@@ -250,6 +253,11 @@ func (h *Handlers) CreateSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var req struct {
+		ProjectID string `json:"project_id"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req) // ignore error for backwards compatibility
+
 	ctx := r.Context()
 	sb, err := h.sandboxClient.CreateSandbox(ctx, h.config.WarmpoolName, h.config.Namespace)
 	if err != nil {
@@ -261,6 +269,7 @@ func (h *Handlers) CreateSession(w http.ResponseWriter, r *http.Request) {
 	sessionID := fmt.Sprintf("sess-%d", time.Now().UnixNano())
 	session := &Session{
 		ID:            sessionID,
+		ProjectID:     req.ProjectID,
 		SandboxID:     sb.SandboxName(),
 		ClaimName:     sb.ClaimName(),
 		Namespace:     h.config.Namespace,
@@ -426,3 +435,72 @@ func (h *Handlers) StartHeartbeatMonitor(ctx context.Context) {
 		}
 	}
 }
+
+func (h *Handlers) DeleteProject(w http.ResponseWriter, r *http.Request) {
+	projectID := r.PathValue("projectId")
+
+	userID, err := auth.GetUserIDFromContext(r.Context())
+	if err != nil {
+		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+		return
+	}
+
+	// 1. Find the project to make sure it exists and belongs to the user
+	project, err := h.store.Queries.FindProjectByID(r.Context(), projectID)
+	if err != nil {
+		http.Error(w, `{"error":"project not found"}`, http.StatusNotFound)
+		return
+	}
+	if project.UserID != userID {
+		http.Error(w, `{"error":"forbidden"}`, http.StatusForbidden)
+		return
+	}
+
+	// 2. Find and terminate any active sandbox session associated with this project ID
+	if h.sandboxClient != nil {
+		h.sessionsMu.Lock()
+		var sessionToClean *Session
+		var sessionKey string
+		for k, s := range h.sessions {
+			if s.ProjectID == projectID {
+				sessionToClean = s
+				sessionKey = k
+				break
+			}
+		}
+		if sessionToClean != nil {
+			delete(h.sessions, sessionKey)
+		}
+		h.sessionsMu.Unlock()
+
+		if sessionToClean != nil {
+			slog.Info("cleaning up sandbox for deleted project", "project_id", projectID, "sandbox_id", sessionToClean.SandboxID)
+			claim := &extensionsv1beta1.SandboxClaim{}
+			err = h.k8sClient.Get(r.Context(), types.NamespacedName{
+				Name:      sessionToClean.ClaimName,
+				Namespace: sessionToClean.Namespace,
+			}, claim)
+			if err == nil {
+				if deleteErr := h.k8sClient.Delete(r.Context(), claim); deleteErr != nil {
+					slog.Error("failed to delete sandbox claim during project deletion", "error", deleteErr)
+				}
+			} else {
+				slog.Warn("sandbox claim not found during project deletion cleanup", "claim", sessionToClean.ClaimName, "error", err)
+			}
+		}
+	}
+
+	// 3. Delete from database (cascading deletes will handle conversation_history)
+	err = h.store.Queries.DeleteProject(r.Context(), sqlcgen.DeleteProjectParams{
+		ID:     projectID,
+		UserID: userID,
+	})
+	if err != nil {
+		slog.Error("failed to delete project", "error", err)
+		http.Error(w, `{"error":"failed to delete project"}`, http.StatusInternalServerError)
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+

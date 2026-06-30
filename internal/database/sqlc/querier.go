@@ -13,6 +13,7 @@ type Querier interface {
 	CreateConversationEntry(ctx context.Context, arg CreateConversationEntryParams) (ConversationHistory, error)
 	CreateProject(ctx context.Context, arg CreateProjectParams) (Project, error)
 	CreateUser(ctx context.Context, arg CreateUserParams) (User, error)
+	DeleteProject(ctx context.Context, arg DeleteProjectParams) error
 	FindProjectByID(ctx context.Context, id string) (Project, error)
 	FindUserByID(ctx context.Context, id string) (User, error)
 	FindUserByUsername(ctx context.Context, username string) (User, error)

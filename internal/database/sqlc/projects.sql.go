@@ -35,6 +35,20 @@ func (q *Queries) CreateProject(ctx context.Context, arg CreateProjectParams) (P
 	return i, err
 }
 
+const deleteProject = `-- name: DeleteProject :exec
+DELETE FROM projects WHERE id = $1 AND user_id = $2
+`
+
+type DeleteProjectParams struct {
+	ID     string `json:"id"`
+	UserID string `json:"user_id"`
+}
+
+func (q *Queries) DeleteProject(ctx context.Context, arg DeleteProjectParams) error {
+	_, err := q.db.Exec(ctx, deleteProject, arg.ID, arg.UserID)
+	return err
+}
+
 const findProjectByID = `-- name: FindProjectByID :one
 SELECT id, title, initial_prompt, user_id, created_at, updated_at FROM projects WHERE id = $1
 `
