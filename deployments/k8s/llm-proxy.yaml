@@ -1,0 +1,57 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llm-proxy-deployment
+  namespace: default
+  labels:
+    app: llm-proxy
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: llm-proxy
+  template:
+    metadata:
+      labels:
+        app: llm-proxy
+    spec:
+      containers:
+        - name: llm-proxy
+          image: mmjsmohit/llm-proxy:latest
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8090
+              name: http
+          env:
+            - name: PORT
+              value: "8090"
+            - name: LLM_PROVIDER
+              value: "gemini"
+            - name: LLM_MODEL
+              value: "gemini-2.5-flash"
+            - name: LLM_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: amiable-secrets
+                  key: llm-api-key
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "300m"
+              memory: "256Mi"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: llm-proxy-svc
+  namespace: default
+spec:
+  selector:
+    app: llm-proxy
+  ports:
+    - protocol: TCP
+      port: 8090
+      targetPort: 8090
+  type: ClusterIP

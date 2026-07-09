@@ -16,3 +16,6 @@ docker-build-be-secondary:
 
 docker-build-router:
 	docker build --no-cache --platform linux/amd64 -t mmjsmohit/sandbox-router:latest -f deployments/docker/sandbox-router/Dockerfile .
+
+docker-build-llm-proxy:
+	docker build --no-cache --platform linux/amd64 -t mmjsmohit/llm-proxy:latest -f deployments/docker/llm-proxy/Dockerfile .
