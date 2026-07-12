@@ -46,6 +46,8 @@ spec:
               value: "8080"
             - name: CLUSTER_DOMAIN
               value: "cluster.local"
+            - name: ROUTER_DOMAIN
+              value: "172.105.45.146.nip.io"
           readinessProbe:
             httpGet:
               path: /healthz
