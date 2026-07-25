@@ -23,3 +23,13 @@ go.work.sum
 
 # env file
 .env
+
+# Kubeconfigs / cluster credentials — never commit these.
+# Keep kubeconfigs outside the repo, or under the ignored .kube/ directory
+# below, and point at them with KUBECONFIG.
+.kube/
+*kubeconfig*
+*kubeConfig*
+*Kubeconfig*
+*KUBECONFIG*
+*kubecfg*

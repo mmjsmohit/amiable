@@ -42,7 +42,7 @@ graph TB
     end
 
     subgraph "Data Plane (Linode LKE)"
-        SR["Sandbox Router<br/>(Go, LoadBalancer :8080)<br/>172.105.45.146"]
+        SR["Sandbox Router<br/>(Go, LoadBalancer :8080)<br/>IP via make cluster-info"]
 
         subgraph "Sandbox Pod (from Warm Pool)"
             SB["Secondary Backend<br/>(Go Agent Loop, :5000)"]
@@ -93,7 +93,7 @@ graph TB
 | Component | Location | Status |
 |---|---|---|
 | **Primary Backend** | [`cmd/primary-backend/main.go`](file:///Users/mohittiwari/Dev/amiable/cmd/primary-backend/main.go) | Working. Claims sandboxes, heartbeat monitor, suspend/resume. **In-memory sessions only** — no DB, no auth, no project CRUD. |
-| **Sandbox Router** | [`cmd/sandbox-router/main.go`](file:///Users/mohittiwari/Dev/amiable/cmd/sandbox-router/main.go) | Fully functional. Deployed as LoadBalancer at `http://172.105.45.146:8080`. Routes via `X-Sandbox-ID` and `X-Sandbox-Port` headers. |
+| **Sandbox Router** | [`cmd/sandbox-router/main.go`](file:///Users/mohittiwari/Dev/amiable/cmd/sandbox-router/main.go) | Fully functional. Deployed as a LoadBalancer Service (`sandbox-router-svc`) on port `8080`; its external IP is discovered via `make cluster-info` (never hardcoded). Routes via `X-Sandbox-ID` and `X-Sandbox-Port` headers. |
 | **Secondary Backend** | [`cmd/secondary-backend/main.go`](file:///Users/mohittiwari/Dev/amiable/cmd/secondary-backend/main.go) | Minimal stub. Only has `/healthz` returning `"OK"`. No agent logic. |
 | **Database Schema** | [`internal/database/migrations/`](file:///Users/mohittiwari/Dev/amiable/internal/database/migrations) | 3 migration files (users, projects, conversation_history) — complete. |
 | **sqlc Queries** | [`internal/database/queries/`](file:///Users/mohittiwari/Dev/amiable/internal/database/queries) | 3 query files with 10 total queries — complete. |
@@ -316,7 +316,7 @@ type Config struct {
     JWTExpiry       time.Duration // Token lifetime (default 24h)
 
     // Sandbox
-    GatewayURL   string // Public URL of the Sandbox Router (e.g. "http://172.105.45.146:8080")
+    GatewayURL   string // Public URL of the Sandbox Router (from `make cluster-info`, e.g. "http://<ROUTER_IP>:8080")
     WarmPoolName string // Name of the SandboxWarmPool CR (e.g. "react-agent-warm-pool")
     Namespace    string // K8s namespace for sandboxes (default "default")
 
@@ -1316,9 +1316,10 @@ The editor page has three panels:
 
 ### 8.3 WebSocket Connection
 
-The frontend opens a WebSocket to the Sandbox Router:
+The frontend opens a WebSocket to the Sandbox Router, where `<ROUTER_IP>` is the
+LoadBalancer IP reported by `make cluster-info`:
 ```javascript
-const ws = new WebSocket("ws://172.105.45.146:8080/api/v1/ws", [], {
+const ws = new WebSocket("ws://<ROUTER_IP>:8080/api/v1/ws", [], {
     headers: {
         "X-Sandbox-ID": sandboxId,
         "X-Sandbox-Port": "5000"

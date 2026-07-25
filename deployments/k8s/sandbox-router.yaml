@@ -46,8 +46,14 @@ spec:
               value: "8080"
             - name: CLUSTER_DOMAIN
               value: "cluster.local"
-            - name: ROUTER_DOMAIN
-              value: "172.105.45.146.nip.io"
+            # ROUTER_DOMAIN is intentionally NOT set.
+            # When unset, the router auto-detects its own domain from any
+            # "*.nip.io" Host header, so nip.io based development works against
+            # any cluster without pinning the LoadBalancer IP (which changes
+            # every time the cluster or Service is recreated).
+            # Only set it when serving a real custom domain, e.g.:
+            # - name: ROUTER_DOMAIN
+            #   value: "preview.amiable.dev"
           readinessProbe:
             httpGet:
               path: /healthz
