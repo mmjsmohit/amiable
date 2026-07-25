@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"os"
 	"strings"
+
+	"github.com/mmjsmohit/amiable/internal/middleware"
 )
 
 const (
@@ -22,24 +24,14 @@ func main() {
 		port = "8080"
 	}
 
+	// The router has no post-start initialization, so liveness and readiness
+	// are the same signal: it is ready as soon as it is listening.
 	http.HandleFunc("/healthz", healthHandler)
-	http.HandleFunc("/", corsMiddleware(proxyHandler))
+	http.HandleFunc("/readyz", healthHandler)
+	http.HandleFunc("/", middleware.CORS(http.HandlerFunc(proxyHandler)).ServeHTTP)
 
 	log.Printf("Go Sandbox Router listening on :%s...\n", port)
 	log.Fatal(http.ListenAndServe(":"+port, nil))
-}
-
-func corsMiddleware(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Sandbox-ID, X-Sandbox-Port")
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		next(w, r)
-	}
 }
 
 func healthHandler(w http.ResponseWriter, r *http.Request) {

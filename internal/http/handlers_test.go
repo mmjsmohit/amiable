@@ -172,7 +172,7 @@ func setupTest(t *testing.T) (*Handlers, *mockDBTX, string, http.Handler) {
 	_ = sandboxv1beta1.AddToScheme(scheme)
 	k8sClient := clientfake.NewClientBuilder().WithScheme(scheme).Build()
 
-	handlers := NewHandlers(store, cfg, k8sClient, nil)
+	handlers := NewHandlers(store, cfg, k8sClient, nil, nil)
 
 	token, err := auth.GenerateToken("user-123", "testuser", cfg.JWTSecret, 1*time.Hour)
 	if err != nil {
@@ -697,6 +697,39 @@ func TestHealthz(t *testing.T) {
 	}
 	if w.Body.String() != "OK" {
 		t.Errorf("expected body 'OK', got %s", w.Body.String())
+	}
+}
+
+// TestReadyzWithoutDatabase asserts /readyz reports 503 when the Postgres pool
+// is unreachable, so Kubernetes pulls the pod out of Service endpoints instead
+// of letting it answer every request with a 500. setupTest builds a Store with
+// no pool, which is exactly the unreachable case.
+func TestReadyzWithoutDatabase(t *testing.T) {
+	_, _, _, router := setupTest(t)
+
+	req := httptest.NewRequest("GET", "/readyz", nil)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusServiceUnavailable {
+		t.Errorf("expected status 503 when the database is unreachable, got %d", w.Code)
+	}
+	if got := w.Header().Get("Retry-After"); got != "5" {
+		t.Errorf("expected Retry-After 5, got %q", got)
+	}
+}
+
+// TestHealthzIndependentOfDatabase asserts liveness stays 200 even with an
+// unreachable database, so a transient outage cannot restart every replica.
+func TestHealthzIndependentOfDatabase(t *testing.T) {
+	_, _, _, router := setupTest(t)
+
+	req := httptest.NewRequest("GET", "/healthz", nil)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Errorf("expected liveness to stay 200 regardless of the database, got %d", w.Code)
 	}
 }
 

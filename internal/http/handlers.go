@@ -14,6 +14,8 @@ import (
 	"github.com/mmjsmohit/amiable/internal/config"
 	"github.com/mmjsmohit/amiable/internal/database"
 	sqlcgen "github.com/mmjsmohit/amiable/internal/database/sqlc"
+	"github.com/mmjsmohit/amiable/internal/s3"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
 	"sigs.k8s.io/agent-sandbox/clients/go/sandbox"
@@ -36,6 +38,7 @@ type Handlers struct {
 	config        *config.Config
 	k8sClient     client.Client
 	sandboxClient *sandbox.Client
+	s3Client      *s3.Client
 	sessions      map[string]*Session
 	sessionsMu    sync.RWMutex
 }
@@ -45,12 +48,14 @@ func NewHandlers(
 	cfg *config.Config,
 	k8sClient client.Client,
 	sandboxClient *sandbox.Client,
+	s3Client *s3.Client,
 ) *Handlers {
 	return &Handlers{
 		store:         store,
 		config:        cfg,
 		k8sClient:     k8sClient,
 		sandboxClient: sandboxClient,
+		s3Client:      s3Client,
 		sessions:      make(map[string]*Session),
 	}
 }
@@ -172,27 +177,12 @@ func (h *Handlers) CreateProject(w http.ResponseWriter, r *http.Request) {
 
 	// 2. Claim a sandbox from the warm pool and create session mapping if client exists
 	if h.sandboxClient != nil {
-		sb, err := h.sandboxClient.CreateSandbox(r.Context(), h.config.WarmpoolName, h.config.Namespace)
+		session, err := h.provisionSession(r.Context(), project.ID)
 		if err != nil {
-			slog.Error("failed to create sandbox", "error", err)
+			slog.Error("failed to provision sandbox", "projectId", project.ID, "error", err)
 			http.Error(w, `{"error":"failed to provision sandbox"}`, http.StatusInternalServerError)
 			return
 		}
-
-		sessionID := fmt.Sprintf("sess-%d", time.Now().UnixNano())
-		session := &Session{
-			ID:            sessionID,
-			ProjectID:     project.ID,
-			SandboxID:     sb.SandboxName(),
-			ClaimName:     sb.ClaimName(),
-			Namespace:     h.config.Namespace,
-			LastHeartbeat: time.Now(),
-			Status:        "running",
-		}
-
-		h.sessionsMu.Lock()
-		h.sessions[sessionID] = session
-		h.sessionsMu.Unlock()
 
 		resp["session_id"] = session.ID
 		resp["sandbox_id"] = session.SandboxID
@@ -259,27 +249,17 @@ func (h *Handlers) CreateSession(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewDecoder(r.Body).Decode(&req) // ignore error for backwards compatibility
 
 	ctx := r.Context()
-	sb, err := h.sandboxClient.CreateSandbox(ctx, h.config.WarmpoolName, h.config.Namespace)
+	projectID := req.ProjectID
+	if projectID == "" {
+		projectID = "default-project"
+	}
+
+	session, err := h.provisionSession(ctx, projectID)
 	if err != nil {
-		slog.Error("failed to create sandbox", "error", err)
-		http.Error(w, fmt.Sprintf(`{"error":"failed to provision sandbox: %s"}`, err.Error()), http.StatusInternalServerError)
+		slog.Error("failed to provision sandbox", "projectId", projectID, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("failed to provision sandbox: %s", err.Error()))
 		return
 	}
-
-	sessionID := fmt.Sprintf("sess-%d", time.Now().UnixNano())
-	session := &Session{
-		ID:            sessionID,
-		ProjectID:     req.ProjectID,
-		SandboxID:     sb.SandboxName(),
-		ClaimName:     sb.ClaimName(),
-		Namespace:     h.config.Namespace,
-		LastHeartbeat: time.Now(),
-		Status:        "running",
-	}
-
-	h.sessionsMu.Lock()
-	h.sessions[sessionID] = session
-	h.sessionsMu.Unlock()
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
@@ -387,6 +367,83 @@ func (h *Handlers) SetSandboxOperatingMode(
 	return nil
 }
 
+// writeJSONError writes a JSON-encoded error response, ensuring the message
+// is properly escaped (k8s admission errors often contain quotes/newlines).
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}
+
+// provisionSession claims a sandbox from the warm pool with PROJECT_ID
+// injected, registers the resulting session, and returns it. If the sandbox
+// handle cannot be obtained, the orphaned claim is cleaned up best-effort.
+func (h *Handlers) provisionSession(ctx context.Context, projectID string) (*Session, error) {
+	if h.sandboxClient == nil {
+		return nil, fmt.Errorf("sandbox client is not initialized")
+	}
+
+	claimName, err := h.claimSandboxWithEnv(ctx, projectID)
+	if err != nil {
+		return nil, err
+	}
+
+	sb, err := h.sandboxClient.GetSandbox(ctx, claimName, h.config.Namespace)
+	if err != nil {
+		slog.Error("failed to get sandbox handle, cleaning up orphaned claim", "claim", claimName, "error", err)
+		// Best-effort cleanup: delete the orphaned claim so it doesn't leak.
+		_ = h.sandboxClient.DeleteSandbox(ctx, claimName, h.config.Namespace)
+		return nil, fmt.Errorf("failed to get sandbox handle: %w", err)
+	}
+
+	session := &Session{
+		ID:            fmt.Sprintf("sess-%d", time.Now().UnixNano()),
+		ProjectID:     projectID,
+		SandboxID:     sb.SandboxName(),
+		ClaimName:     sb.ClaimName(),
+		Namespace:     h.config.Namespace,
+		LastHeartbeat: time.Now(),
+		Status:        "running",
+	}
+
+	h.sessionsMu.Lock()
+	h.sessions[session.ID] = session
+	h.sessionsMu.Unlock()
+
+	return session, nil
+}
+
+// claimSandboxWithEnv creates a SandboxClaim with the PROJECT_ID environment
+// variable injected so the Secondary Backend can scope S3 backups and
+// conversation history to the correct project.
+func (h *Handlers) claimSandboxWithEnv(ctx context.Context, projectID string) (string, error) {
+	if h.k8sClient == nil {
+		return "", fmt.Errorf("k8sClient is not initialized")
+	}
+
+	claim := &extensionsv1beta1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			GenerateName: "sandbox-claim-",
+			Namespace:    h.config.Namespace,
+		},
+		Spec: extensionsv1beta1.SandboxClaimSpec{
+			WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{
+				Name: h.config.WarmpoolName,
+			},
+			Env: []extensionsv1beta1.EnvVar{
+				{Name: "PROJECT_ID", Value: projectID},
+			},
+		},
+	}
+
+	if err := h.k8sClient.Create(ctx, claim); err != nil {
+		return "", fmt.Errorf("failed to create SandboxClaim: %w", err)
+	}
+
+	slog.Info("SandboxClaim created with PROJECT_ID", "claim", claim.Name, "projectId", projectID)
+	return claim.Name, nil
+}
+
 // StartHeartbeatMonitor runs a background worker to monitor heartbeats and suspend idle sandboxes
 func (h *Handlers) StartHeartbeatMonitor(ctx context.Context) {
 	ticker := time.NewTicker(30 * time.Second)
@@ -490,6 +547,16 @@ func (h *Handlers) DeleteProject(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// 2.5. Delete S3 workspace backup to prevent orphaned storage accumulation.
+	if h.s3Client != nil {
+		slog.Info("deleting S3 workspace backup for project", "project_id", projectID)
+		if err := h.s3Client.DeleteWorkspace(r.Context(), projectID); err != nil {
+			// Log but don't fail the request — the DB and sandbox cleanup
+			// are more critical than the S3 cleanup.
+			slog.Error("failed to delete S3 workspace backup during project deletion", "project_id", projectID, "error", err)
+		}
+	}
+
 	// 3. Delete from database (cascading deletes will handle conversation_history)
 	err = h.store.Queries.DeleteProject(r.Context(), sqlcgen.DeleteProjectParams{
 		ID:     projectID,
@@ -504,3 +571,25 @@ func (h *Handlers) DeleteProject(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// Readyz reports whether the API is able to serve requests, which means its
+// Postgres pool is reachable. Kubernetes uses it as the readiness probe, so a
+// pod with a broken database connection is removed from Service endpoints
+// instead of answering every request with a 500.
+//
+// Liveness lives at /healthz and deliberately checks nothing, so a transient
+// database outage cannot get every replica restarted at once.
+func (h *Handlers) Readyz(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+
+	if err := h.store.Ping(ctx); err != nil {
+		slog.Warn("readiness check failed", "error", err)
+		w.Header().Set("Retry-After", "5")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		w.Write([]byte("NOT READY"))
+		return
+	}
+
+	w.WriteHeader(http.StatusOK)
+	w.Write([]byte("READY"))
+}

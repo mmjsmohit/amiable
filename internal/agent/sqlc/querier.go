@@ -10,7 +10,7 @@ import (
 
 type Querier interface {
 	CreateConversationEntry(ctx context.Context, arg CreateConversationEntryParams) (ConversationHistory, error)
-	ListConversationHistory(ctx context.Context) ([]ConversationHistory, error)
+	ListConversationHistory(ctx context.Context, projectID string) ([]ConversationHistory, error)
 }
 
 var _ Querier = (*Queries)(nil)

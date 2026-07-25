@@ -138,6 +138,44 @@ rotates the values in place.
 Everything deploys into the `default` namespace (see the `Makefile` comment for
 why that is not configurable).
 
+> **Credential rotation:** live R2 keys were committed to this repo's git
+> history before they were removed from the tree. Removing them from `HEAD` does
+> not invalidate them — rotate them in the Cloudflare dashboard and re-run
+> `make cluster-secrets`. See [`SECURITY.md`](../SECURITY.md).
+
+#### S3 / R2 environment variable names
+`make cluster-secrets` turns each `R2_*` variable above into an
+`amiable-secrets` key, and `sandbox-template.yaml` injects those keys into every
+sandbox as `S3_BUCKET`, `S3_REGION`, `S3_ENDPOINT`, `S3_ACCESS_KEY` and
+`S3_SECRET_KEY`. **Those five are the canonical names** — both the primary and
+secondary backends read them.
+
+The primary backend originally used a different set (`S3_BUCKET_NAME`,
+`S3_REGION_NAME`, `S3_ENDPOINT_URL`, `S3_ACCESS_KEY_ID`,
+`S3_SECRET_ACCESS_KEY`), which meant an env file written for one service left
+the other without S3 access. Those spellings are still accepted as deprecated
+fallbacks so existing deployments keep working, and the canonical name wins when
+both are set — but use the canonical names for anything new. See
+[`.env.example`](../.env.example).
+
+#### CORS
+Both the primary backend and the sandbox router read `FRONTEND_URL` — a
+comma-separated list of browser origins allowed to call them cross-origin. When
+it is unset they fall back to `Access-Control-Allow-Origin: *`, which is fine for
+local and nip.io development but means any site a user visits can call the API
+from their browser. Set it in production, e.g.
+`FRONTEND_URL=https://amiable.dev`.
+
+#### Image tags
+The manifests pin image tags (`v0.1.0`) rather than `:latest`, because a mutable
+tag makes a rollout unreproducible — replicas and concurrently created sandboxes
+can end up on different builds, and there is nothing to roll back to. The tag is
+also the Makefile's `IMAGE_TAG`, so build and deploy together:
+```bash
+make docker-build-all IMAGE_TAG=v0.2.0
+# push each image, then bump the tag in deployments/k8s/*.yaml
+```
+
 ### 4. Deploy the data plane
 ```bash
 make cluster-deploy

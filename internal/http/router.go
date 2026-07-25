@@ -15,11 +15,17 @@ func NewRouter(h *Handlers, jwtSecret []byte) http.Handler {
 	mux.HandleFunc("POST /api/v1/signup", h.SignUp)
 	mux.HandleFunc("POST /api/v1/signin", h.SignIn)
 
-	// Health check (no auth)
+	// Liveness (no auth): the process is up and serving. Deliberately checks no
+	// dependencies, so a database blip cannot get the pod restarted.
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte("OK"))
 	})
+
+	// Readiness (no auth): the API can actually serve requests, which means its
+	// database is reachable. Returns 503 otherwise so the pod is taken out of
+	// Service endpoints instead of answering every request with a 500.
+	mux.HandleFunc("GET /readyz", h.Readyz)
 
 	// Protected routes (wrapped with authMiddleware)
 	mux.Handle("POST /api/v1/projects", authMiddleware(http.HandlerFunc(h.CreateProject)))

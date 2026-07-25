@@ -4,9 +4,9 @@ import React, { useState, useEffect, useRef } from "react";
 import { useParams, useRouter } from "next/navigation";
 
 interface Project {
-  ID: string;
-  Title: string;
-  InitialPrompt: string;
+  id: string;
+  title: string;
+  initial_prompt: string;
 }
 
 interface FileItem {
@@ -78,11 +78,12 @@ export default function ProjectWorkspace() {
   }, [projectID, router]);
 
   const fetchProjectInfo = async (token: string) => {
-    const apiUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+    const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
     try {
       const response = await fetch(`${apiUrl}/api/v1/projects/${projectID}`, {
         headers: {
           Authorization: `Bearer ${token}`,
+            "X-Auth-Token": token,
         },
       });
 
@@ -92,7 +93,7 @@ export default function ProjectWorkspace() {
 
       const data = await response.json();
       setProject(data);
-      initializeSandboxSession(token, data.ID);
+      initializeSandboxSession(token, data.id);
     } catch (err: any) {
       setError(err.message || "Failed to load project details");
       setLoading(false);
@@ -100,7 +101,7 @@ export default function ProjectWorkspace() {
   };
 
   const initializeSandboxSession = async (token: string, pId: string) => {
-    const apiUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+    const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
     const cachedSession = localStorage.getItem(`sandbox_session_${pId}`);
 
     let activeSession = null;
@@ -120,6 +121,7 @@ export default function ProjectWorkspace() {
           method: "POST",
           headers: {
             Authorization: `Bearer ${token}`,
+            "X-Auth-Token": token,
             "Content-Type": "application/json",
           },
           body: JSON.stringify({ session_id: activeSession.sessionId }),
@@ -139,6 +141,7 @@ export default function ProjectWorkspace() {
           method: "POST",
           headers: {
             Authorization: `Bearer ${token}`,
+            "X-Auth-Token": token,
             "Content-Type": "application/json",
           },
           body: JSON.stringify({ project_id: pId }),
@@ -173,12 +176,13 @@ export default function ProjectWorkspace() {
 
     // Heartbeat loop
     const token = localStorage.getItem("amiable_token");
-    const apiUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+    const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
     const heartbeatInterval = setInterval(() => {
       fetch(`${apiUrl}/api/sessions/heartbeat`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${token}`,
+            "X-Auth-Token": token,
           "Content-Type": "application/json",
         },
         body: JSON.stringify({ session_id: session.sessionId }),
@@ -361,7 +365,7 @@ export default function ProjectWorkspace() {
           <button className="btn-secondary" style={{ padding: "6px 12px" }} onClick={() => router.push("/dashboard")}>
             ← Dashboard
           </button>
-          <span style={{ fontWeight: 700, fontSize: "16px" }}>{project?.Title}</span>
+          <span style={{ fontWeight: 700, fontSize: "16px" }}>{project?.title}</span>
           <span style={{ fontSize: "12px", background: "rgba(16, 185, 129, 0.1)", border: "1px solid rgba(16, 185, 129, 0.2)", color: "#a7f3d0", padding: "2px 8px", borderRadius: "12px" }}>
             Active Session
           </span>

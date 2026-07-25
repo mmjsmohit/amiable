@@ -13,6 +13,7 @@ import (
 	"github.com/mmjsmohit/amiable/internal/database"
 	apihttp "github.com/mmjsmohit/amiable/internal/http"
 	"github.com/mmjsmohit/amiable/internal/middleware"
+	"github.com/mmjsmohit/amiable/internal/s3"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -70,15 +71,39 @@ func main() {
 		log.Fatalf("failed to initialize sandbox client SDK: %v", err)
 	}
 
+	// 4.5. Initialize S3 client for workspace lifecycle. Optional: without
+	// credentials the client is left nil and S3 cleanup on project deletion
+	// is skipped (the handler guards on nil).
+	var s3Client *s3.Client
+	if cfg.S3AccessKeyID != "" && cfg.S3SecretAccessKey != "" {
+		if c, s3Err := s3.NewClient(ctx, s3.Config{
+			Bucket:    cfg.S3BucketName,
+			Region:    cfg.S3RegionName,
+			Endpoint:  cfg.S3EndpointURL,
+			AccessKey: cfg.S3AccessKeyID,
+			SecretKey: cfg.S3SecretAccessKey,
+		}); s3Err != nil {
+			log.Printf("WARNING: failed to initialize S3 client, workspace cleanup on project deletion disabled: %v", s3Err)
+		} else {
+			s3Client = c
+		}
+	} else {
+		log.Printf("S3 credentials not configured; workspace cleanup on project deletion disabled")
+	}
+
 	// 5. Initialize Handlers
-	handlers := apihttp.NewHandlers(store, cfg, k8sClient, sandboxClient)
+	handlers := apihttp.NewHandlers(store, cfg, k8sClient, sandboxClient, s3Client)
 
 	// 6. Start Heartbeat Monitor
 	go handlers.StartHeartbeatMonitor(ctx)
 
 	// 7. Initialize Router & Middlewares
+	// The CORS allow-list comes from cfg (FRONTEND_URL) so it is validated and
+	// logged alongside the rest of the configuration; an empty value keeps the
+	// permissive "*" development default.
 	router := apihttp.NewRouter(handlers, cfg.JWTSecret)
-	handler := middleware.Recover(middleware.Logging(middleware.CORS(router)))
+	corsOrigins := middleware.ParseOrigins(cfg.FrontendURL)
+	handler := middleware.Recover(middleware.Logging(middleware.CORSWithOrigins(corsOrigins, router)))
 
 	// 8. Server start & graceful shutdown
 	server := &http.Server{

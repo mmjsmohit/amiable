@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 )
 
 type readFileArgs struct {
@@ -32,7 +31,10 @@ func (r *Registry) registerReadFile() {
 				return "", err
 			}
 			// Safe join to prevent dir traversal
-			targetPath := filepath.Clean(filepath.Join(r.workspaceDir, parsed.Path))
+			targetPath, err := safeJoin(r.workspaceDir, parsed.Path)
+			if err != nil {
+				return "", err
+			}
 			content, err := os.ReadFile(targetPath)
 			if err != nil {
 				return "", fmt.Errorf("failed to read file %s: %w", parsed.Path, err)

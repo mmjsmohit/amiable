@@ -33,3 +33,6 @@ go.work.sum
 *Kubeconfig*
 *KUBECONFIG*
 *kubecfg*
+
+# Compiled service binaries (produced by `make build`).
+/bin/

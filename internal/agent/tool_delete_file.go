@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"time"
 
 	"github.com/mmjsmohit/amiable/internal/ws"
@@ -35,7 +34,10 @@ func (r *Registry) registerDeleteFile() {
 				return "", err
 			}
 
-			targetPath := filepath.Clean(filepath.Join(r.workspaceDir, parsed.Path))
+			targetPath, err := safeJoin(r.workspaceDir, parsed.Path)
+			if err != nil {
+				return "", err
+			}
 
 			// Verify it's a file and exists
 			info, err := os.Stat(targetPath)

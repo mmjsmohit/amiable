@@ -41,7 +41,10 @@ func (r *Registry) registerWriteFile() {
 				return "", err
 			}
 
-			targetPath := filepath.Clean(filepath.Join(r.workspaceDir, parsed.Path))
+			targetPath, err := safeJoin(r.workspaceDir, parsed.Path)
+			if err != nil {
+				return "", err
+			}
 
 			// Read old content if file exists
 			var oldContent string
