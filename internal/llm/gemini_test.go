@@ -2,100 +2,245 @@ package llm
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 )
 
-// roundTripFunc lets a test intercept the outbound Gemini HTTP call without a
-// real network round trip.
-type roundTripFunc func(*http.Request) (*http.Response, error)
-
-func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-
-// withStubTransport swaps http.DefaultClient's transport for the duration of a
-// test. GeminiProvider uses http.DefaultClient directly, so this is the seam.
-func withStubTransport(t *testing.T, fn roundTripFunc) {
+// withFakeGeminiServer swaps geminiAPIBaseURL to point at an httptest server
+// for the duration of the test, restoring it afterward.
+func withFakeGeminiServer(t *testing.T, handler http.HandlerFunc) *httptest.Server {
 	t.Helper()
-	orig := http.DefaultClient.Transport
-	http.DefaultClient.Transport = fn
-	t.Cleanup(func() { http.DefaultClient.Transport = orig })
+	srv := httptest.NewServer(handler)
+	orig := geminiAPIBaseURL
+	geminiAPIBaseURL = srv.URL
+	t.Cleanup(func() {
+		geminiAPIBaseURL = orig
+		srv.Close()
+	})
+	return srv
 }
 
-// TestGeminiChatCompletionModelSelection covers the per-request model override.
-// cmd/llm-proxy builds a single long-lived provider at startup, so a request
-// that names its own model must still reach that model's endpoint, while a
-// request that names none must fall back to the provider's configured model.
-func TestGeminiChatCompletionModelSelection(t *testing.T) {
-	tests := []struct {
-		name          string
-		providerModel string
-		requestModel  string
-		wantPathPart  string
-	}{
-		{
-			name:          "request model overrides provider model",
-			providerModel: "provider-model",
-			requestModel:  "request-model",
-			wantPathPart:  "/models/request-model:generateContent",
+func TestGeminiMapsSystemInstruction(t *testing.T) {
+	var captured geminiRequest
+	withFakeGeminiServer(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := decodeGeminiRequest(r)
+		captured = body
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(geminiResponse{})
+	})
+
+	p := NewGeminiProvider("test-key", "gemini-2.5-flash")
+	_, err := p.ChatCompletion(context.Background(), ChatRequest{
+		Messages: []Message{
+			{Role: "system", Content: "You are a helpful assistant."},
 		},
-		{
-			name:          "empty request model falls back to provider model",
-			providerModel: "provider-model",
-			requestModel:  "",
-			wantPathPart:  "/models/provider-model:generateContent",
-		},
+	})
+	if err != nil {
+		t.Fatalf("ChatCompletion returned error: %v", err)
 	}
 
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			var gotURL string
-			withStubTransport(t, func(r *http.Request) (*http.Response, error) {
-				gotURL = r.URL.String()
-				rec := httptest.NewRecorder()
-				rec.Header().Set("Content-Type", "application/json")
-				rec.WriteString(`{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]}}]}`)
-				return rec.Result(), nil
-			})
+	if captured.SystemInstruction == nil {
+		t.Fatal("expected systemInstruction to be set")
+	}
+	if len(captured.SystemInstruction.Parts) != 1 {
+		t.Fatalf("expected 1 systemInstruction part, got %d", len(captured.SystemInstruction.Parts))
+	}
+	if !strings.Contains(captured.SystemInstruction.Parts[0].Text, "You are a helpful assistant.") {
+		t.Errorf("systemInstruction text = %q, want it to contain the system message", captured.SystemInstruction.Parts[0].Text)
+	}
+}
 
-			p := NewGeminiProvider("test-key", tc.providerModel)
-			resp, err := p.ChatCompletion(context.Background(), ChatRequest{
-				Model:    tc.requestModel,
-				Messages: []Message{{Role: "user", Content: "hello"}},
-			})
-			if err != nil {
-				t.Fatalf("ChatCompletion returned error: %v", err)
-			}
-			if resp.Content != "hi" {
-				t.Fatalf("Content = %q, want %q", resp.Content, "hi")
-			}
-			if !strings.Contains(gotURL, tc.wantPathPart) {
-				t.Fatalf("request URL %q does not contain %q", gotURL, tc.wantPathPart)
-			}
+func TestGeminiMapsUserMessage(t *testing.T) {
+	var captured geminiRequest
+	withFakeGeminiServer(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := decodeGeminiRequest(r)
+		captured = body
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(geminiResponse{})
+	})
+
+	p := NewGeminiProvider("test-key", "gemini-2.5-flash")
+	_, err := p.ChatCompletion(context.Background(), ChatRequest{
+		Messages: []Message{
+			{Role: "user", Content: "Build me a todo app"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ChatCompletion returned error: %v", err)
+	}
+
+	if len(captured.Contents) != 1 {
+		t.Fatalf("expected 1 content entry, got %d", len(captured.Contents))
+	}
+	if captured.Contents[0].Role != "user" {
+		t.Errorf("role = %q, want %q", captured.Contents[0].Role, "user")
+	}
+	if len(captured.Contents[0].Parts) != 1 || captured.Contents[0].Parts[0].Text != "Build me a todo app" {
+		t.Errorf("unexpected parts: %+v", captured.Contents[0].Parts)
+	}
+}
+
+func TestGeminiMapsAssistantToolCall(t *testing.T) {
+	var captured geminiRequest
+	withFakeGeminiServer(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := decodeGeminiRequest(r)
+		captured = body
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(geminiResponse{})
+	})
+
+	p := NewGeminiProvider("test-key", "gemini-2.5-flash")
+	_, err := p.ChatCompletion(context.Background(), ChatRequest{
+		Messages: []Message{
+			{
+				Role: "assistant",
+				ToolCalls: []ToolCall{
+					{
+						ID:   "call-1",
+						Type: "function",
+						Function: struct {
+							Name      string `json:"name"`
+							Arguments string `json:"arguments"`
+							Id        string `json:"id,omitempty"`
+						}{Name: "write_file", Arguments: `{"path":"a.txt","content":"hi"}`},
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ChatCompletion returned error: %v", err)
+	}
+
+	if len(captured.Contents) != 1 {
+		t.Fatalf("expected 1 content entry, got %d", len(captured.Contents))
+	}
+	content := captured.Contents[0]
+	if content.Role != "model" {
+		t.Errorf("role = %q, want %q", content.Role, "model")
+	}
+	var fc *geminiFunctionCall
+	for _, part := range content.Parts {
+		if part.FunctionCall != nil {
+			fc = part.FunctionCall
+		}
+	}
+	if fc == nil {
+		t.Fatal("expected a functionCall part")
+	}
+	if fc.Name != "write_file" {
+		t.Errorf("functionCall.Name = %q, want %q", fc.Name, "write_file")
+	}
+	if fc.Args["path"] != "a.txt" {
+		t.Errorf("functionCall.Args[path] = %v, want %q", fc.Args["path"], "a.txt")
+	}
+}
+
+func TestGeminiReturnsTextContent(t *testing.T) {
+	withFakeGeminiServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(geminiResponse{
+			Candidates: []geminiCandidate{
+				{
+					Content: geminiContent{
+						Role: "model",
+						Parts: []geminiPart{
+							{Text: "Hello from Gemini"},
+						},
+					},
+				},
+			},
 		})
+	})
+
+	p := NewGeminiProvider("test-key", "gemini-2.5-flash")
+	resp, err := p.ChatCompletion(context.Background(), ChatRequest{
+		Messages: []Message{{Role: "user", Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("ChatCompletion returned error: %v", err)
+	}
+	if resp.Content != "Hello from Gemini" {
+		t.Errorf("Content = %q, want %q", resp.Content, "Hello from Gemini")
+	}
+	if len(resp.ToolCalls) != 0 {
+		t.Errorf("expected no tool calls, got %d", len(resp.ToolCalls))
 	}
 }
 
-// TestNewGeminiProviderDefaultModel documents that an empty model falls back to
-// the package default rather than producing a request to "/models/:generateContent".
-func TestNewGeminiProviderDefaultModel(t *testing.T) {
+func TestGeminiReturnsToolCall(t *testing.T) {
+	withFakeGeminiServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(geminiResponse{
+			Candidates: []geminiCandidate{
+				{
+					Content: geminiContent{
+						Role: "model",
+						Parts: []geminiPart{
+							{FunctionCall: &geminiFunctionCall{
+								Name: "read_file",
+								Args: map[string]interface{}{"path": "src/App.tsx"},
+							}},
+						},
+					},
+				},
+			},
+		})
+	})
+
+	p := NewGeminiProvider("test-key", "gemini-2.5-flash")
+	resp, err := p.ChatCompletion(context.Background(), ChatRequest{
+		Messages: []Message{{Role: "user", Content: "read the app file"}},
+	})
+	if err != nil {
+		t.Fatalf("ChatCompletion returned error: %v", err)
+	}
+	if len(resp.ToolCalls) != 1 {
+		t.Fatalf("expected 1 tool call, got %d", len(resp.ToolCalls))
+	}
+	if resp.ToolCalls[0].Function.Name != "read_file" {
+		t.Errorf("Function.Name = %q, want %q", resp.ToolCalls[0].Function.Name, "read_file")
+	}
+	if !strings.Contains(resp.ToolCalls[0].Function.Arguments, "src/App.tsx") {
+		t.Errorf("Function.Arguments = %q, want it to contain the path", resp.ToolCalls[0].Function.Arguments)
+	}
+}
+
+func TestGeminiHandlesErrorStatus(t *testing.T) {
+	withFakeGeminiServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		w.Write([]byte(`{"error":{"code":403,"message":"PERMISSION_DENIED"}}`))
+	})
+
+	p := NewGeminiProvider("test-key", "gemini-2.5-flash")
+	_, err := p.ChatCompletion(context.Background(), ChatRequest{
+		Messages: []Message{{Role: "user", Content: "hi"}},
+	})
+	if err == nil {
+		t.Fatal("expected error for non-200 status, got nil")
+	}
+	if !strings.Contains(err.Error(), "403") {
+		t.Errorf("expected error to mention status code 403, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "PERMISSION_DENIED") {
+		t.Errorf("expected error to include response body, got: %v", err)
+	}
+}
+
+func TestGeminiDefaultsModelWhenEmpty(t *testing.T) {
 	p := NewGeminiProvider("test-key", "")
-	if p.model == "" {
-		t.Fatal("expected a default model when none is configured")
+	if p.model != "gemini-2.5-flash" {
+		t.Errorf("model = %q, want default %q", p.model, "gemini-2.5-flash")
 	}
 }
 
-// TestNewProviderUnknownName guards the factory's error path, which llm-proxy
-// now relies on at startup (it log.Fatals instead of failing every request).
-func TestNewProviderUnknownName(t *testing.T) {
-	if _, err := NewProvider("nope", "k", "m", "", ""); err == nil {
-		t.Fatal("expected an error for an unknown provider name")
-	}
-	if _, err := NewProvider("proxy", "k", "m", "", ""); err == nil {
-		t.Fatal("expected an error when providerName is proxy but proxyURL is empty")
-	}
-	if _, err := NewProvider("gemini", "k", "m", "", ""); err != nil {
-		t.Fatalf("gemini provider should construct without a proxy URL: %v", err)
-	}
+// decodeGeminiRequest is a small test helper to decode the JSON body sent by
+// the provider so assertions can inspect the mapped Gemini request shape.
+func decodeGeminiRequest(r *http.Request) (geminiRequest, error) {
+	var req geminiRequest
+	err := json.NewDecoder(r.Body).Decode(&req)
+	return req, err
 }

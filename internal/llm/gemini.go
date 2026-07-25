@@ -9,6 +9,11 @@ import (
 	"net/http"
 )
 
+// geminiAPIBaseURL is the base URL for the Gemini generateContent API.
+// Overridable in tests to point at an httptest fake server instead of the
+// real Google endpoint.
+var geminiAPIBaseURL = "https://generativelanguage.googleapis.com"
+
 type GeminiProvider struct {
 	apiKey string
 	model  string
@@ -123,7 +128,7 @@ func (p *GeminiProvider) ChatCompletion(ctx context.Context, req ChatRequest) (*
 		model = req.Model
 	}
 
-	url := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s", model, p.apiKey)
+	url := fmt.Sprintf("%s/v1beta/models/%s:generateContent?key=%s", geminiAPIBaseURL, model, p.apiKey)
 	httpReq, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(reqBody))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create http request: %w", err)
