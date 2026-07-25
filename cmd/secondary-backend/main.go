@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -270,16 +271,21 @@ func main() {
 
 // startPeriodicSync launches a background goroutine that uploads the workspace
 // to S3 every 5 minutes as a safety net against crashes (OOM kills, node
-// evictions) that bypass graceful teardown. Returns a stop function.
+// evictions) that bypass graceful teardown. Returns a stop function that blocks
+// until any in-flight upload completes, preventing a race with the shutdown
+// upload.
 func startPeriodicSync(workspaceDir, projectID string, s3Client *s3.Client) func() {
 	if s3Client == nil {
 		return func() {}
 	}
 
+	var wg sync.WaitGroup
 	ticker := time.NewTicker(5 * time.Minute)
 	done := make(chan struct{})
 
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		for {
 			select {
 			case <-done:
@@ -299,5 +305,6 @@ func startPeriodicSync(workspaceDir, projectID string, s3Client *s3.Client) func
 
 	return func() {
 		close(done)
+		wg.Wait()
 	}
 }

@@ -419,6 +419,10 @@ func (h *Handlers) SetSandboxOperatingMode(
 // variable injected so the Secondary Backend can scope S3 backups and
 // conversation history to the correct project.
 func (h *Handlers) claimSandboxWithEnv(ctx context.Context, projectID string) (string, error) {
+	if h.k8sClient == nil {
+		return "", fmt.Errorf("k8sClient is not initialized")
+	}
+
 	claim := &extensionsv1beta1.SandboxClaim{
 		ObjectMeta: metav1.ObjectMeta{
 			GenerateName: "sandbox-claim-",

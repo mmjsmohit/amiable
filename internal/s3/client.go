@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -15,6 +16,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
 type Client struct {
@@ -104,22 +107,78 @@ func (c *Client) DownloadWorkspace(ctx context.Context, projectID string, destDi
 	return nil
 }
 
-// DeleteWorkspace removes the workspace tarball (and any related objects)
-// from S3 for the given projectID. Returns nil if the object does not exist.
+// DeleteWorkspace removes the workspace tarball and all cached node_modules
+// objects from S3 for the given projectID. Returns nil if any object does not exist.
 func (c *Client) DeleteWorkspace(ctx context.Context, projectID string) error {
+	// Delete the workspace tarball.
 	key := fmt.Sprintf("projects/%s/workspace.tar.gz", projectID)
-	_, err := c.s3Client.DeleteObject(ctx, &s3.DeleteObjectInput{
+	if _, err := c.s3Client.DeleteObject(ctx, &s3.DeleteObjectInput{
 		Bucket: &c.bucket,
 		Key:    &key,
-	})
-	if err != nil {
-		// Don't treat "not found" as an error — the object is already absent.
-		if strings.Contains(err.Error(), "NotFound") || strings.Contains(err.Error(), "NoSuchKey") || strings.Contains(err.Error(), "404") {
-			return nil
-		}
+	}); err != nil && !isNotFoundError(err) {
 		return fmt.Errorf("failed to delete workspace from S3: %w", err)
 	}
+
+	// Delete all cached node_modules tarballs under the project prefix.
+	nodeModulesPrefix := fmt.Sprintf("projects/%s/node_modules/", projectID)
+	if err := c.deleteObjectsByPrefix(ctx, nodeModulesPrefix); err != nil {
+		return fmt.Errorf("failed to cleanup cached node_modules: %w", err)
+	}
+
 	return nil
+}
+
+// deleteObjectsByPrefix lists and deletes all objects under the given prefix
+// in a single batch (up to 1000 keys per request).
+func (c *Client) deleteObjectsByPrefix(ctx context.Context, prefix string) error {
+	listOutput, err := c.s3Client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+		Bucket: &c.bucket,
+		Prefix: &prefix,
+	})
+	if err != nil {
+		if isNotFoundError(err) {
+			return nil
+		}
+		return fmt.Errorf("failed to list objects for prefix %q: %w", prefix, err)
+	}
+
+	if len(listOutput.Contents) == 0 {
+		return nil
+	}
+
+	objectIDs := make([]types.ObjectIdentifier, len(listOutput.Contents))
+	for i, obj := range listOutput.Contents {
+		objectIDs[i] = types.ObjectIdentifier{Key: obj.Key}
+	}
+
+	_, err = c.s3Client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+		Bucket: &c.bucket,
+		Delete: &types.Delete{Objects: objectIDs},
+	})
+	if err != nil {
+		return fmt.Errorf("failed to delete %d objects under prefix %q: %w", len(objectIDs), prefix, err)
+	}
+
+	return nil
+}
+
+// isNotFoundError checks whether the S3 error indicates the object/key does
+// not exist, using the AWS SDK's typed error interfaces.
+func isNotFoundError(err error) bool {
+	var nsk *types.NoSuchKey
+	if errors.As(err, &nsk) {
+		return true
+	}
+	var nf *types.NotFound
+	if errors.As(err, &nf) {
+		return true
+	}
+	// HeadObject returns a 404 HTTP response error, not a typed S3 error.
+	var respErr *smithyhttp.ResponseError
+	if errors.As(err, &respErr) && respErr.HTTPStatusCode() == 404 {
+		return true
+	}
+	return false
 }
 
 // PackageLockHash computes a SHA-256 hex digest of package-lock.json in the
@@ -149,7 +208,11 @@ func (c *Client) CacheNodeModules(ctx context.Context, projectID, workspaceDir, 
 	}
 
 	var buf bytes.Buffer
-	if err := TarGz(nodeModulesDir, &buf); err != nil {
+	// Use tarGzAll to include nested node_modules directories that npm keeps
+	// when version conflicts prevent hoisting. The workspace TarGz function
+	// deliberately excludes node_modules — that's correct for workspace
+	// backups but wrong here.
+	if err := tarGzAll(nodeModulesDir, &buf); err != nil {
 		return fmt.Errorf("failed to compress node_modules: %w", err)
 	}
 
@@ -180,7 +243,7 @@ func (c *Client) RestoreNodeModules(ctx context.Context, projectID, workspaceDir
 		Key:    &key,
 	})
 	if err != nil {
-		if strings.Contains(err.Error(), "NotFound") || strings.Contains(err.Error(), "NoSuchKey") {
+		if isNotFoundError(err) {
 			return false, nil
 		}
 		return false, fmt.Errorf("failed to download node_modules cache: %w", err)
@@ -210,9 +273,7 @@ func (c *Client) WorkspaceExists(ctx context.Context, projectID string) (bool, e
 		Key:    &key,
 	})
 	if err != nil {
-		// A common check for not found errors is checking the HTTP status or the error type
-		// If error contains "NotFound" or "404" or "NoSuchKey", it doesn't exist
-		if strings.Contains(err.Error(), "NotFound") || strings.Contains(err.Error(), "NoSuchKey") || strings.Contains(err.Error(), "404") {
+		if isNotFoundError(err) {
 			return false, nil
 		}
 		return false, fmt.Errorf("failed to head object: %w", err)
@@ -259,6 +320,66 @@ func TarGz(srcDir string, writer io.Writer) error {
 			return err
 		}
 
+		header.Name = filepath.ToSlash(rel)
+
+		if err := tw.WriteHeader(header); err != nil {
+			return err
+		}
+
+		if info.Mode().IsDir() {
+			return nil
+		}
+
+		file, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+
+		_, err = io.Copy(tw, file)
+		return err
+	})
+}
+
+// tarGzAll compresses srcDir into writer. Unlike TarGz, it does NOT exclude
+// node_modules directories. This is used by CacheNodeModules so that nested
+// node_modules (from npm version conflicts) are properly cached.
+func tarGzAll(srcDir string, writer io.Writer) error {
+	gw := gzip.NewWriter(writer)
+	defer gw.Close()
+	tw := tar.NewWriter(gw)
+	defer tw.Close()
+
+	srcDir = filepath.Clean(srcDir)
+
+	return filepath.Walk(srcDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+
+		rel, err := filepath.Rel(srcDir, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+
+		// Exclude .git directories only (node_modules is excluded by TarGz but NOT here).
+		parts := strings.Split(rel, string(filepath.Separator))
+		for _, part := range parts {
+			if part == ".git" {
+				if info.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+		}
+
+		header, err := tar.FileInfoHeader(info, info.Name())
+		if err != nil {
+			return err
+		}
 		header.Name = filepath.ToSlash(rel)
 
 		if err := tw.WriteHeader(header); err != nil {
