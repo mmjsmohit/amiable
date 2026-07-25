@@ -38,6 +38,29 @@ spec:
           volumeMounts:
             - name: workspace
               mountPath: /workspace
+          # /healthz and /readyz return 503 until the agent has finished
+          # bootstrapping (S3 rehydrate / vite scaffold / npm install) and the
+          # Vite dev server is up. Without this probe the pod is marked Ready as
+          # soon as it starts, and the Sandbox Router forwards preview traffic
+          # to a sandbox with nothing listening on 3000 (surfaces as a 502).
+          # failureThreshold x periodSeconds must exceed the worst-case
+          # bootstrap, which the agent caps at 5 minutes (60 x 5s = 300s).
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 5000
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 60
+          # Liveness only checks that the HTTP server itself is answering, so a
+          # slow or failed bootstrap does not crash-loop the pod (a failed
+          # bootstrap keeps the sandbox NOT READY and inspectable instead).
+          livenessProbe:
+            httpGet:
+              path: /api/v1/status
+              port: 5000
+            initialDelaySeconds: 10
+            periodSeconds: 15
           env:
             - name: LLM_PROVIDER
               value: "proxy"

@@ -4,13 +4,16 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"log"
 	"log/slog"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -34,8 +37,29 @@ CREATE TABLE IF NOT EXISTS conversation_history (
 );
 `
 
+// bootstrapResult holds the resources that only come into existence once the
+// workspace has been bootstrapped: the SQLite handle (the database file lives
+// *inside* the workspace, so it cannot be opened before an S3 rehydrate has
+// extracted the tarball over that directory) and the Vite dev-server process.
+type bootstrapResult struct {
+	db   *sql.DB
+	vite *exec.Cmd
+}
+
 func main() {
 	slog.Info("Starting Secondary Backend...")
+
+	// ready gates /healthz and /readyz. It stays false until bootstrap has
+	// fully succeeded, so the Sandbox Router (and the kubelet readiness probe)
+	// will not send preview or agent traffic to a sandbox whose Vite dev server
+	// and workspace are not up yet. Only ever set to true, and only by the
+	// bootstrap goroutine below.
+	var ready atomic.Bool
+
+	// resources is written once by the bootstrap goroutine and read by request
+	// handlers and the teardown path, so it must be accessed atomically. A nil
+	// value means bootstrap has not completed.
+	var resources atomic.Pointer[bootstrapResult]
 
 	// 1. Read configuration
 	projectID := os.Getenv("PROJECT_ID")
@@ -85,48 +109,47 @@ func main() {
 		}
 	}
 
-	// 3. Bootstrap workspace (download S3 backup or scaffold fresh React app)
+	// 3. Bootstrap the workspace and open its SQLite database in the background.
+	// This is deliberately asynchronous: an S3 rehydrate plus npm install can
+	// take minutes, and the HTTP server must already be listening so that
+	// /healthz can answer 503 (not connection-refused) for the whole window.
 	bootCtx, bootCancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	cmdVite, err := agent.Bootstrap(bootCtx, projectID, workspaceDir, s3Client)
-	bootCancel()
-	if err != nil {
-		slog.Error("Failed to bootstrap workspace", "error", err)
-	}
+	defer bootCancel()
 
-	// 4. Initialize local SQLite Database inside workspace
-	dbDir := filepath.Join(workspaceDir, ".amiable")
-	if err := os.MkdirAll(dbDir, 0755); err != nil {
-		log.Fatalf("failed to create database directory: %v", err)
-	}
+	bootDone := make(chan struct{})
+	go func() {
+		defer close(bootDone)
 
-	dbPath := filepath.Join(dbDir, "conversations.db")
-	db, err := sql.Open("sqlite", dbPath)
-	if err != nil {
-		log.Fatalf("failed to open sqlite database: %v", err)
-	}
-	defer db.Close()
+		res, err := bootstrapWorkspace(bootCtx, projectID, workspaceDir, s3Client)
+		if err != nil {
+			// Deliberately not fatal: the pod stays up and keeps reporting
+			// NOT READY so the router routes around it and an operator can
+			// inspect the logs, rather than crash-looping.
+			slog.Error("Failed to bootstrap workspace; sandbox will stay NOT READY", "error", err)
+			return
+		}
 
-	if _, err := db.Exec(sqliteSchema); err != nil {
-		log.Fatalf("failed to initialize sqlite schema: %v", err)
-	}
-	slog.Info("SQLite database initialized successfully", "path", dbPath)
+		resources.Store(res)
+		ready.Store(true)
+		slog.Info("Bootstrap complete, sandbox is ready to serve traffic", "projectId", projectID)
+	}()
 
-	// 5. Initialize WebSockets Server
+	// 4. Initialize WebSockets Server
 	wsServer := ws.NewServer()
 	wsCtx, wsCancel := context.WithCancel(context.Background())
 	defer wsCancel()
 	go wsServer.Start(wsCtx)
 
-	// 6. Initialize Tool Registry
+	// 5. Initialize Tool Registry
 	registry := agent.NewRegistry(workspaceDir, wsServer)
 
-	// 7. Initialize LLM Provider Client
+	// 6. Initialize LLM Provider Client
 	provider, err := llm.NewProvider(llmProviderName, llmAPIKey, llmModel, llmProxyURL, projectID)
 	if err != nil {
 		log.Fatalf("failed to create LLM provider: %v", err)
 	}
 
-	// 8. Register Routes
+	// 7. Register Routes
 	mux := http.NewServeMux()
 
 	// POST /api/v1/conversation -> Execute Agent Loop
@@ -143,8 +166,17 @@ func main() {
 			return
 		}
 
+		res := resources.Load()
+		if res == nil {
+			// Bootstrap has not finished, so the workspace and its conversation
+			// database do not exist yet.
+			w.Header().Set("Retry-After", "5")
+			http.Error(w, `{"error":"sandbox is still bootstrapping"}`, http.StatusServiceUnavailable)
+			return
+		}
+
 		slog.Info("Running agent loop", "prompt", req.Prompt)
-		response, err := agent.RunAgent(r.Context(), projectID, req.Prompt, db, provider, registry, wsServer)
+		response, err := agent.RunAgent(r.Context(), projectID, req.Prompt, res.db, provider, registry, wsServer)
 		if err != nil {
 			slog.Error("Agent execution failed", "error", err)
 			w.Header().Set("Content-Type", "application/json")
@@ -201,10 +233,20 @@ func main() {
 		})
 	})
 
-	// GET /healthz -> Health Check
+	// GET /healthz -> readiness-gated health check.
+	//
+	// This intentionally reports 503 until bootstrap succeeds. The Sandbox
+	// Router and the kubelet readiness probe both use it to decide whether the
+	// sandbox can take traffic, and a bare 200 here caused requests to be
+	// routed to a pod whose Vite dev server was not listening yet (surfacing as
+	// a 502 through the router).
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte("OK"))
+		writeReadiness(w, ready.Load())
+	})
+
+	// GET /readyz -> same signal as /healthz, under the conventional name.
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		writeReadiness(w, ready.Load())
 	})
 
 	server := &http.Server{
@@ -222,7 +264,7 @@ func main() {
 		}
 	}()
 
-	// 9. Start periodic S3 safety sync (every 5 minutes) to protect against
+	// 8. Start periodic S3 safety sync (every 5 minutes) to protect against
 	// pod crashes / OOM kills / node evictions that bypass graceful teardown.
 	syncStop := startPeriodicSync(workspaceDir, projectID, s3Client)
 
@@ -241,11 +283,24 @@ func main() {
 		slog.Error("Server forced to shutdown", "error", err)
 	}
 
-	// Kill Vite dev server if running
-	if cmdVite != nil && cmdVite.Process != nil {
-		slog.Info("Terminating Vite dev server process...")
-		if err := cmdVite.Process.Signal(syscall.SIGTERM); err != nil {
-			cmdVite.Process.Kill()
+	// Stop an in-flight bootstrap and wait for the goroutine to return, so it
+	// cannot start Vite or write to the workspace during teardown.
+	bootCancel()
+	<-bootDone
+
+	if res := resources.Load(); res != nil {
+		// Kill Vite dev server if running
+		if res.vite != nil && res.vite.Process != nil {
+			slog.Info("Terminating Vite dev server process...")
+			if err := res.vite.Process.Signal(syscall.SIGTERM); err != nil {
+				res.vite.Process.Kill()
+			}
+		}
+
+		// Close the SQLite handle before the workspace is tarred up, so the
+		// backup captures a fully flushed database file.
+		if err := res.db.Close(); err != nil {
+			slog.Error("failed to close conversation database", "error", err)
 		}
 	}
 
@@ -267,6 +322,69 @@ func main() {
 	}
 
 	slog.Info("Secondary Backend exited cleanly.")
+}
+
+// bootstrapWorkspace performs the slow, failure-prone workspace setup:
+// rehydrating (or scaffolding) the project, starting the Vite dev server, and
+// opening the conversation database that lives inside the workspace. It returns
+// only once every one of those steps has succeeded, so a non-nil result means
+// the sandbox is genuinely serviceable.
+func bootstrapWorkspace(ctx context.Context, projectID, workspaceDir string, s3Client *s3.Client) (*bootstrapResult, error) {
+	cmdVite, err := agent.Bootstrap(ctx, projectID, workspaceDir, s3Client)
+	if err != nil {
+		return nil, fmt.Errorf("bootstrap workspace: %w", err)
+	}
+
+	// The database lives under the workspace so that it is captured by the S3
+	// workspace tarball; it can only be opened after Bootstrap has populated
+	// that directory.
+	// agent.Bootstrap has already started Vite by this point, and it is not tied
+	// to ctx, so any failure below must tear it down rather than leak a dev
+	// server into a sandbox that will never report ready.
+	killVite := func() {
+		if cmdVite == nil || cmdVite.Process == nil {
+			return
+		}
+		if err := cmdVite.Process.Signal(syscall.SIGTERM); err != nil {
+			cmdVite.Process.Kill()
+		}
+	}
+
+	dbDir := filepath.Join(workspaceDir, ".amiable")
+	if err := os.MkdirAll(dbDir, 0755); err != nil {
+		killVite()
+		return nil, fmt.Errorf("create database directory: %w", err)
+	}
+
+	dbPath := filepath.Join(dbDir, "conversations.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		killVite()
+		return nil, fmt.Errorf("open sqlite database: %w", err)
+	}
+
+	if _, err := db.Exec(sqliteSchema); err != nil {
+		db.Close()
+		killVite()
+		return nil, fmt.Errorf("initialize sqlite schema: %w", err)
+	}
+	slog.Info("SQLite database initialized successfully", "path", dbPath)
+
+	return &bootstrapResult{db: db, vite: cmdVite}, nil
+}
+
+// writeReadiness renders the shared response body used by /healthz and /readyz:
+// 200 once bootstrap has completed, 503 with a Retry-After hint while it is
+// still in progress (or has failed).
+func writeReadiness(w http.ResponseWriter, ready bool) {
+	if !ready {
+		w.Header().Set("Retry-After", "5")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		w.Write([]byte("BOOTSTRAPPING"))
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	w.Write([]byte("OK"))
 }
 
 // startPeriodicSync launches a background goroutine that uploads the workspace
