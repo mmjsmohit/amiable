@@ -19,12 +19,17 @@ type Config struct {
 	WarmpoolName string
 	Namespace    string
 
-	// R2 Config
+	// S3 / R2 Config
 	S3BucketName      string
 	S3RegionName      string
 	S3EndpointURL     string
 	S3AccessKeyID     string
 	S3SecretAccessKey string
+
+	// FrontendURL is the browser origin(s) allowed to call this API
+	// cross-origin, comma-separated. Empty means "allow any origin", the
+	// development default.
+	FrontendURL string
 
 	// LLM Stuff
 	LLMProvider  string
@@ -37,8 +42,15 @@ type Config struct {
 // Notes:
 //   - WARM_POOL_NAME is the documented variable name; WARMPOOL_NAME is kept as a
 //     deprecated alias.
+//   - S3/R2 settings use the same names as the SandboxTemplate and the secondary
+//     backend (S3_BUCKET, S3_REGION, S3_ENDPOINT, S3_ACCESS_KEY,
+//     S3_SECRET_KEY). The primary backend originally read a different set
+//     (S3_BUCKET_NAME, S3_REGION_NAME, S3_ENDPOINT_URL, S3_ACCESS_KEY_ID,
+//     S3_SECRET_ACCESS_KEY), so those are still honoured as deprecated
+//     fallbacks and existing deployments keep working; the canonical name wins
+//     when both are set.
 //   - S3/R2 credentials are read from the environment only and default to empty
-//     (S3_BUCKET_NAME is the exception, defaulting to "amiable"). They are
+//     (the bucket is the exception, defaulting to "amiable"). They are
 //     intentionally not required here, because S3 is optional at runtime — the
 //     S3 client is only built when a bucket is configured.
 func Load() (*Config, error) {
@@ -50,14 +62,15 @@ func Load() (*Config, error) {
 		GatewayURL:        getSafeEnvVal("GATEWAY_URL", ""),
 		WarmpoolName:      firstSafeEnvVal("react-agent-warm-pool", "WARM_POOL_NAME", "WARMPOOL_NAME"),
 		Namespace:         getSafeEnvVal("NAMESPACE", "default"),
-		S3BucketName:      getSafeEnvVal("S3_BUCKET_NAME", "amiable"),
-		S3RegionName:      getSafeEnvVal("S3_REGION_NAME", ""),
-		S3AccessKeyID:     getSafeEnvVal("S3_ACCESS_KEY_ID", ""),
-		S3SecretAccessKey: getSafeEnvVal("S3_SECRET_ACCESS_KEY", ""),
-		S3EndpointURL:     getSafeEnvVal("S3_ENDPOINT_URL", ""),
+		S3BucketName:      firstSafeEnvVal("amiable", "S3_BUCKET", "S3_BUCKET_NAME"),
+		S3RegionName:      firstSafeEnvVal("", "S3_REGION", "S3_REGION_NAME"),
+		S3AccessKeyID:     firstSafeEnvVal("", "S3_ACCESS_KEY", "S3_ACCESS_KEY_ID"),
+		S3SecretAccessKey: firstSafeEnvVal("", "S3_SECRET_KEY", "S3_SECRET_ACCESS_KEY"),
+		S3EndpointURL:     firstSafeEnvVal("", "S3_ENDPOINT", "S3_ENDPOINT_URL"),
 		LLMProvider:       getSafeEnvVal("LLM_PROVIDER", ""),
 		LLMAPIKey:         getSafeEnvVal("LLM_API_KEY", ""),
 		LLMModelName:      getSafeEnvVal("LLM_MODEL_NAME", ""),
+		FrontendURL:       getSafeEnvVal("FRONTEND_URL", ""),
 	}
 
 	if cfg.DatabaseURL == "" {
