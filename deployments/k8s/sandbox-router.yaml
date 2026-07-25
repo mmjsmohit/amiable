@@ -37,8 +37,12 @@ spec:
               app: sandbox-router
       containers:
         - name: router
-          image: mmjsmohit/sandbox-router:latest
-          imagePullPolicy: Always
+          # Pinned tag, not :latest — a mutable tag makes rollouts
+          # unreproducible (the 2 replicas can land on different builds) and
+          # there is nothing to roll back to. Keep in sync with IMAGE_TAG in the
+          # Makefile.
+          image: mmjsmohit/sandbox-router:v0.1.0
+          imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8080
           env:
@@ -54,9 +58,16 @@ spec:
             # Only set it when serving a real custom domain, e.g.:
             # - name: ROUTER_DOMAIN
             #   value: "preview.amiable.dev"
+            #
+            # FRONTEND_URL restricts CORS to the given browser origin(s)
+            # (comma-separated). When unset the router falls back to
+            # "Access-Control-Allow-Origin: *", which is fine for nip.io
+            # development but should be set in production:
+            # - name: FRONTEND_URL
+            #   value: "https://amiable.dev"
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: 8080
             initialDelaySeconds: 5
             periodSeconds: 5

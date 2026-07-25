@@ -28,8 +28,12 @@ spec:
       terminationGracePeriodSeconds: 60
       containers:
         - name: react-agent
-          image: mmjsmohit/react-agent-runner:latest # Holds Node.js, Go agent binary, npm
-          imagePullPolicy: Always
+          # Holds Node.js, the Go agent binary and npm.
+          # Pinned tag, not :latest — sandboxes are created continuously, so a
+          # mutable tag means concurrently running sandboxes can be on different
+          # agent builds. Keep in sync with IMAGE_TAG in the Makefile.
+          image: mmjsmohit/react-agent-runner:v0.1.0
+          imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 5000
               name: agent-api

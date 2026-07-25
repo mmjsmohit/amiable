@@ -571,7 +571,6 @@ func (h *Handlers) DeleteProject(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-
 // Readyz reports whether the API is able to serve requests, which means its
 // Postgres pool is reachable. Kubernetes uses it as the readiness probe, so a
 // pod with a broken database connection is removed from Service endpoints

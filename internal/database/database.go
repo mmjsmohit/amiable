@@ -44,3 +44,13 @@ func (s *Store) Close() {
 func (s *Store) Pool() *pgxpool.Pool {
 	return s.pool
 }
+
+// Ping verifies the database is reachable. It reports an error instead of
+// panicking when the Store has no pool, which happens for a Store constructed
+// directly (as tests do) rather than via Connect.
+func (s *Store) Ping(ctx context.Context) error {
+	if s == nil || s.pool == nil {
+		return fmt.Errorf("database pool is not initialized")
+	}
+	return s.pool.Ping(ctx)
+}

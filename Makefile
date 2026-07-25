@@ -14,14 +14,34 @@ generate:
 	sqlc generate
 migrate:
 	migrate -database "$(DATABASE_URL)" -path internal/database/migrations up
+# Image tag applied to every service image. This MUST match the tags pinned in
+# deployments/k8s/*.yaml — the manifests no longer reference :latest, because a
+# mutable tag makes a rollout unreproducible (nodes can end up running different
+# builds) and defeats rollback. Bump this and the manifests together:
+#   make docker-build-all IMAGE_TAG=v0.2.0
+# Each target also tags :latest so `docker push ...:latest` keeps working for
+# anyone following the older walkthrough.
+IMAGE_TAG ?= v0.1.0
+
 docker-build-be-secondary:
-	docker build --no-cache --platform linux/amd64 -t mmjsmohit/react-agent-runner:latest -f deployments/docker/secondary-backend/Dockerfile .
+	docker build --no-cache --platform linux/amd64 \
+		-t mmjsmohit/react-agent-runner:$(IMAGE_TAG) \
+		-t mmjsmohit/react-agent-runner:latest \
+		-f deployments/docker/secondary-backend/Dockerfile .
 
 docker-build-router:
-	docker build --no-cache --platform linux/amd64 -t mmjsmohit/sandbox-router:latest -f deployments/docker/sandbox-router/Dockerfile .
+	docker build --no-cache --platform linux/amd64 \
+		-t mmjsmohit/sandbox-router:$(IMAGE_TAG) \
+		-t mmjsmohit/sandbox-router:latest \
+		-f deployments/docker/sandbox-router/Dockerfile .
 
 docker-build-llm-proxy:
-	docker build --no-cache --platform linux/amd64 -t mmjsmohit/llm-proxy:latest -f deployments/docker/llm-proxy/Dockerfile .
+	docker build --no-cache --platform linux/amd64 \
+		-t mmjsmohit/llm-proxy:$(IMAGE_TAG) \
+		-t mmjsmohit/llm-proxy:latest \
+		-f deployments/docker/llm-proxy/Dockerfile .
+
+docker-build-all: docker-build-be-secondary docker-build-router docker-build-llm-proxy
 
 # ---------------------------------------------------------------------------
 # Cluster bootstrap (IP agnostic — nothing here is pinned to a specific
@@ -122,4 +142,5 @@ cluster-info:
 
 cluster-bootstrap: cluster-install-agent-sandbox cluster-secrets cluster-deploy cluster-info
 
+.PHONY: docker-build-be-secondary docker-build-router docker-build-llm-proxy docker-build-all
 .PHONY: cluster-install-agent-sandbox cluster-secrets cluster-deploy cluster-info cluster-bootstrap

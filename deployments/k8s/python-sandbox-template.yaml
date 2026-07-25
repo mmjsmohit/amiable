@@ -13,7 +13,13 @@ spec:
       containers:
       - name: python-runtime
         # The test_client.py expects the image to be agent-sandbox/examples/python-runtime-sandbox
-        image: us-central1-docker.pkg.dev/k8s-staging-images/agent-sandbox/python-runtime-sandbox:latest-main
+        # Pinned to the upstream build for the agent-sandbox release this repo
+        # targets (v0.5.0, see AGENT_SANDBOX_VERSION in the Makefile) instead of
+        # the rolling "latest-main" tag, which tracks upstream's main branch and
+        # can change under a running deployment. Bump this together with
+        # AGENT_SANDBOX_VERSION; the registry's tag list has the matching
+        # v<date>-v<version> tag for each release.
+        image: us-central1-docker.pkg.dev/k8s-staging-images/agent-sandbox/python-runtime-sandbox:v20260624-v0.5.0
         ports:
         - containerPort: 8888
         readinessProbe:
