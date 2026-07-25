@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -47,7 +46,10 @@ func (r *Registry) registerUpdateFile() {
 				return "", err
 			}
 
-			targetPath := filepath.Clean(filepath.Join(r.workspaceDir, parsed.Path))
+			targetPath, err := safeJoin(r.workspaceDir, parsed.Path)
+			if err != nil {
+				return "", err
+			}
 
 			// Read file content
 			data, err := os.ReadFile(targetPath)
