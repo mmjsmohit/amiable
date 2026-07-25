@@ -57,11 +57,9 @@ func (r *Registry) registerWriteFile() {
 				}
 			}
 
-			// Ensure directory exists
-			if dir := filepath.Dir(relPath); dir != "." {
-				if err := root.MkdirAll(dir, 0755); err != nil {
-					return "", fmt.Errorf("failed to create directory: %w", err)
-				}
+			// Ensure directory exists ("." is a no-op for an os.Root).
+			if err := root.MkdirAll(filepath.Dir(relPath), 0755); err != nil {
+				return "", fmt.Errorf("failed to create directory: %w", err)
 			}
 
 			// Write content

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/mmjsmohit/amiable/internal/ws"
 )
@@ -14,7 +13,7 @@ import (
 // openWorkspaceRoot opens workspaceDir as an os.Root and validates relPath
 // for use within it.
 //
-// A lexical filepath.Clean/HasPrefix check is NOT sufficient to contain file
+// A lexical path check is NOT sufficient on its own to contain file
 // access: it stops "../secret.txt" but not "link/secret.txt" where
 // workspace/link is a symlink pointing outside the workspace, because the
 // standard os functions follow intermediate symlinks. os.Root confines every
@@ -26,25 +25,18 @@ import (
 // Remove, MkdirAll) with the returned relative path — never os.ReadFile and
 // friends on a joined pathname. Close the Root when done.
 func openWorkspaceRoot(workspaceDir, relPath string) (*os.Root, string, error) {
-	if relPath == "" {
-		return nil, "", fmt.Errorf("path must not be empty")
-	}
-	if filepath.IsAbs(relPath) {
-		return nil, "", fmt.Errorf("path must be relative to the workspace: %s", relPath)
-	}
-
-	// Reject traversal lexically up front so the caller gets a clear error
-	// rather than an opaque os.Root failure. os.Root remains the real boundary.
-	cleaned := filepath.Clean(relPath)
-	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
-		return nil, "", fmt.Errorf("path escapes workspace directory: %s", relPath)
+	// filepath.IsLocal rejects empty, absolute, and escaping ("..") paths in one
+	// step. Doing it lexically up front gives the caller a clear error rather
+	// than an opaque os.Root failure; os.Root remains the real boundary.
+	if !filepath.IsLocal(relPath) {
+		return nil, "", fmt.Errorf("path must be relative to and contained in the workspace: %q", relPath)
 	}
 
 	root, err := os.OpenRoot(workspaceDir)
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to open workspace: %w", err)
 	}
-	return root, cleaned, nil
+	return root, filepath.Clean(relPath), nil
 }
 
 type Tool struct {

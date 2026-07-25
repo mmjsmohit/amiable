@@ -119,8 +119,9 @@ func main() {
 	bootCtx, bootCancel := context.WithCancel(context.Background())
 	defer bootCancel()
 
-	// bootFailed asks main to shut the process down after bootstrap has
-	// exhausted its retries. Liveness deliberately stays 200 during bootstrap
+	// bootFailed asks main to shut the process down once the sandbox can no
+	// longer be made serviceable: bootstrap exhausted its retries, or the dev
+	// server died afterwards. Liveness deliberately stays 200 during bootstrap
 	// so a slow rehydrate cannot crash-loop the pod, which means nothing else
 	// would ever replace a permanently wedged sandbox.
 	bootFailed := make(chan struct{})
@@ -129,7 +130,9 @@ func main() {
 	go func() {
 		defer close(bootDone)
 
-		res, err := bootstrapWithRetry(bootCtx, projectID, workspaceDir, s3Client)
+		res, err := retryBootstrap(bootCtx, func(attemptCtx context.Context) (*bootstrapResult, error) {
+			return bootstrapWorkspace(attemptCtx, projectID, workspaceDir, s3Client)
+		})
 		if err != nil {
 			if bootCtx.Err() != nil {
 				// Cancelled by teardown, not a real failure.
@@ -144,16 +147,13 @@ func main() {
 		ready.Store(true)
 		slog.Info("Bootstrap complete, sandbox is ready to serve traffic", "projectId", projectID)
 
-		// Keep watching the dev server. If Vite dies later the sandbox can no
-		// longer serve previews, so it must drop out of readiness instead of
-		// reporting 200 indefinitely.
+		// Keep watching the dev server. Without it the sandbox can no longer
+		// serve previews, so drop out of readiness immediately (rather than
+		// reporting 200 indefinitely) and then exit so Kubernetes replaces the
+		// pod: staying alive but permanently unready is the same wedged state
+		// that bounded bootstrap retries exist to avoid.
 		select {
 		case err := <-res.vite.Exited():
-			// Without a dev server the sandbox can no longer serve previews.
-			// Drop out of readiness immediately so the router stops sending it
-			// traffic, then exit so Kubernetes replaces the pod: staying alive
-			// but permanently unready is the same wedged state that bounded
-			// bootstrap retries exist to avoid.
 			ready.Store(false)
 			slog.Error("Vite dev server exited; sandbox is no longer ready", "error", err)
 			close(bootFailed)
@@ -295,16 +295,16 @@ func main() {
 	// pod crashes / OOM kills / node evictions that bypass graceful teardown.
 	syncStop := startPeriodicSync(workspaceDir, projectID, s3Client)
 
-	// Block until a signal is received, or bootstrap gives up. Either way the
-	// teardown below still runs, so a partially populated workspace is backed
-	// up before the pod is replaced.
-	bootstrapTerminal := false
+	// Block until a signal is received, or the sandbox declares itself
+	// unserviceable. Either way the teardown below still runs, so a partially
+	// populated workspace is backed up before the pod is replaced.
+	exitNonZero := false
 	select {
 	case sig := <-shutdownSig:
 		slog.Info("Received shutdown signal", "signal", sig)
 	case <-bootFailed:
-		slog.Error("Shutting down: workspace bootstrap could not be completed")
-		bootstrapTerminal = true
+		slog.Error("Shutting down: the sandbox can no longer be made serviceable")
+		exitNonZero = true
 	}
 
 	// Stop the periodic sync goroutine before final S3 upload.
@@ -346,10 +346,10 @@ func main() {
 		syncWorkspace(s3Client, projectID, workspaceDir)
 	}
 
-	if bootstrapTerminal {
+	if exitNonZero {
 		// Exit non-zero so the kubelet restarts the container and the sandbox
 		// gets a fresh attempt, rather than lingering permanently NOT READY.
-		slog.Error("Secondary Backend exiting non-zero after terminal bootstrap failure.")
+		slog.Error("Secondary Backend exiting non-zero after an unrecoverable failure.")
 		os.Exit(1)
 	}
 
@@ -367,6 +367,11 @@ func firstEnv(keys ...string) string {
 	return ""
 }
 
+// Worst-case bootstrap is bootstrapAttempts * bootstrapAttemptTimeout plus the
+// accumulated backoff: 3*180s + 10s + 20s = 570s. The readiness probe in
+// deployments/k8s/sandbox-template.yaml is sized to cover that window
+// (periodSeconds 5 * failureThreshold 120 = 600s) so the two budgets tell the
+// same story; shortening either one means revisiting the other.
 const (
 	// bootstrapAttempts bounds how many times a failing bootstrap is retried
 	// before the process gives up and exits.
@@ -376,28 +381,16 @@ const (
 	bootstrapAttemptTimeout = 3 * time.Minute
 )
 
-// Worst-case bootstrap is bootstrapAttempts * bootstrapAttemptTimeout plus the
-// accumulated backoff: 3*180s + 10s + 20s = 570s. The readiness probe in
-// deployments/k8s/sandbox-template.yaml is sized to cover that window
-// (periodSeconds 5 * failureThreshold 120 = 600s) so the two budgets tell the
-// same story; shortening either one means revisiting the other.
-
 // bootstrapRetryBackoff is the delay before the first retry; it doubles after
 // each further failure. A variable so tests can shorten it.
 var bootstrapRetryBackoff = 10 * time.Second
 
-// bootstrapWithRetry runs bootstrapWorkspace with bounded retries and
-// exponential backoff. Bootstrap depends on S3 and the npm registry, so a
-// transient failure is common and must not permanently wedge the sandbox; a
-// failure that survives every attempt is treated as terminal by the caller.
-func bootstrapWithRetry(ctx context.Context, projectID, workspaceDir string, s3Client *s3.Client) (*bootstrapResult, error) {
-	return retryBootstrap(ctx, func(attemptCtx context.Context) (*bootstrapResult, error) {
-		return bootstrapWorkspace(attemptCtx, projectID, workspaceDir, s3Client)
-	})
-}
-
-// retryBootstrap holds the retry policy, separated from the bootstrap work
-// itself so it can be exercised without S3 or npm.
+// retryBootstrap runs attempt with bounded retries and exponential backoff.
+// Bootstrap depends on S3 and the npm registry, so a transient failure is
+// common and must not permanently wedge the sandbox; a failure that survives
+// every attempt is treated as terminal by the caller. attempt is a parameter
+// rather than a direct bootstrapWorkspace call so the retry policy can be
+// exercised without S3 or npm.
 func retryBootstrap(ctx context.Context, attempt func(context.Context) (*bootstrapResult, error)) (*bootstrapResult, error) {
 	backoff := bootstrapRetryBackoff
 
@@ -419,21 +412,22 @@ func retryBootstrap(ctx context.Context, attempt func(context.Context) (*bootstr
 		// A deterministic failure (unusable workspace, broken dev script) will
 		// fail identically on every attempt. Give up now so the pod is replaced
 		// promptly instead of sitting NOT READY through the whole retry budget.
-		var termErr *agent.TerminalError
-		if errors.As(err, &termErr) {
+		if errors.Is(err, agent.ErrTerminal) {
 			return nil, fmt.Errorf("bootstrap failed with an unrecoverable error: %w", err)
 		}
 
-		if i < bootstrapAttempts {
-			slog.Error("Bootstrap attempt failed, retrying",
-				"attempt", i, "of", bootstrapAttempts, "retryIn", backoff, "error", err)
-			select {
-			case <-time.After(backoff):
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-			backoff *= 2
+		if i == bootstrapAttempts {
+			break
 		}
+
+		slog.Error("Bootstrap attempt failed, retrying",
+			"attempt", i, "of", bootstrapAttempts, "retryIn", backoff, "error", err)
+		select {
+		case <-time.After(backoff):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		backoff *= 2
 	}
 
 	return nil, fmt.Errorf("bootstrap failed after %d attempts: %w", bootstrapAttempts, err)
@@ -445,7 +439,7 @@ func retryBootstrap(ctx context.Context, attempt func(context.Context) (*bootstr
 // only once every one of those steps has succeeded, so a non-nil result means
 // the sandbox is genuinely serviceable.
 func bootstrapWorkspace(ctx context.Context, projectID, workspaceDir string, s3Client *s3.Client) (*bootstrapResult, error) {
-	cmdVite, err := agent.Bootstrap(ctx, projectID, workspaceDir, s3Client)
+	vite, err := agent.Bootstrap(ctx, projectID, workspaceDir, s3Client)
 	if err != nil {
 		return nil, fmt.Errorf("bootstrap workspace: %w", err)
 	}
@@ -456,29 +450,36 @@ func bootstrapWorkspace(ctx context.Context, projectID, workspaceDir string, s3C
 	// agent.Bootstrap has already started Vite by this point, and it is not tied
 	// to ctx, so any failure below must tear it down rather than leak a dev
 	// server into a sandbox that will never report ready.
-	killVite := cmdVite.Stop
+	db, err := openConversationDB(workspaceDir)
+	if err != nil {
+		vite.Stop()
+		return nil, err
+	}
 
+	return &bootstrapResult{db: db, vite: vite}, nil
+}
+
+// openConversationDB creates the workspace-local database directory and opens
+// the conversation database with its schema applied.
+func openConversationDB(workspaceDir string) (*sql.DB, error) {
 	dbDir := filepath.Join(workspaceDir, ".amiable")
 	if err := os.MkdirAll(dbDir, 0755); err != nil {
-		killVite()
 		return nil, fmt.Errorf("create database directory: %w", err)
 	}
 
 	dbPath := filepath.Join(dbDir, "conversations.db")
 	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {
-		killVite()
 		return nil, fmt.Errorf("open sqlite database: %w", err)
 	}
 
 	if _, err := db.Exec(sqliteSchema); err != nil {
 		db.Close()
-		killVite()
 		return nil, fmt.Errorf("initialize sqlite schema: %w", err)
 	}
 	slog.Info("SQLite database initialized successfully", "path", dbPath)
 
-	return &bootstrapResult{db: db, vite: cmdVite}, nil
+	return db, nil
 }
 
 // writeReadiness renders the shared response body used by /healthz and /readyz:

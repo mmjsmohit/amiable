@@ -19,18 +19,16 @@ import (
 	"github.com/mmjsmohit/amiable/internal/s3"
 )
 
-// TerminalError marks a bootstrap failure that cannot succeed on a retry —
+// ErrTerminal marks a bootstrap failure that cannot succeed on a retry —
 // a malformed workspace, an unusable vite config, a broken dev script. Callers
-// use it to skip the retry budget and fail fast, since retrying a deterministic
-// failure only delays the pod replacement that will actually fix it.
-type TerminalError struct{ Err error }
+// match it with errors.Is to skip the retry budget and fail fast, since
+// retrying a deterministic failure only delays the pod replacement that will
+// actually fix it.
+var ErrTerminal = errors.New("unrecoverable bootstrap failure")
 
-func (e *TerminalError) Error() string { return e.Err.Error() }
-func (e *TerminalError) Unwrap() error { return e.Err }
-
-// terminal wraps err so bootstrapWithRetry stops immediately.
+// terminal builds an error marked with ErrTerminal so retries are skipped.
 func terminal(format string, args ...any) error {
-	return &TerminalError{Err: fmt.Errorf(format, args...)}
+	return fmt.Errorf("%s: %w", fmt.Sprintf(format, args...), ErrTerminal)
 }
 
 // npmCmd builds an npm command rooted at dir with stdout/stderr wired through.
@@ -70,7 +68,7 @@ func restoreNodeModulesCache(ctx context.Context, projectID, workspaceDir string
 // from the S3 node_modules cache when the package-lock.json hash matches,
 // otherwise npm install runs and the result is cached. It then patches the Vite
 // config for hostname support (nip.io routing) and starts the Vite dev server on
-// port 3000, returning only once that server is actually accepting connections.
+// port 3000, returning only once that server actually serves a request.
 func Bootstrap(ctx context.Context, projectID string, workspaceDir string, s3Client *s3.Client) (*ViteServer, error) {
 	// 1. Ensure workspace directory exists
 	if err := os.MkdirAll(workspaceDir, 0755); err != nil {
@@ -93,17 +91,16 @@ func Bootstrap(ctx context.Context, projectID string, workspaceDir string, s3Cli
 		if err := s3Client.DownloadWorkspace(ctx, projectID, workspaceDir); err != nil {
 			return nil, fmt.Errorf("failed to download workspace from S3: %w", err)
 		}
-		// A rehydrated tarball is not guaranteed to be a usable project: a
-		// workspace holding only package-lock.json used to be treated as
-		// "already scaffolded", and npm run dev then failed with ENOENT.
-		if err := scaffoldIfNeeded(ctx, workspaceDir); err != nil {
-			return nil, err
-		}
 	} else {
 		slog.Info("No existing workspace found in S3, bootstrapping fresh React+TypeScript project", "projectId", projectID)
-		if err := scaffoldIfNeeded(ctx, workspaceDir); err != nil {
-			return nil, err
-		}
+	}
+
+	// Scaffold whichever path we took: a rehydrated tarball is not guaranteed to
+	// be a usable project either — a workspace holding only package-lock.json
+	// used to be treated as "already scaffolded", and npm run dev then failed
+	// with ENOENT.
+	if err := scaffoldIfNeeded(ctx, workspaceDir); err != nil {
+		return nil, err
 	}
 
 	// 3. Restore node_modules from the S3 cache when the package-lock.json hash
@@ -186,6 +183,7 @@ type ViteServer struct {
 	exited chan error
 }
 
+// newViteServer takes ownership of an already-started command.
 func newViteServer(cmd *exec.Cmd) *ViteServer {
 	v := &ViteServer{cmd: cmd, exited: make(chan error, 1)}
 	go func() { v.exited <- cmd.Wait() }()
@@ -197,7 +195,7 @@ func (v *ViteServer) Exited() <-chan error { return v.exited }
 
 // Stop terminates the dev server if it is still running, preferring SIGTERM.
 func (v *ViteServer) Stop() {
-	if v == nil || v.cmd == nil || v.cmd.Process == nil {
+	if v.cmd.Process == nil {
 		return
 	}
 	if err := v.cmd.Process.Signal(syscall.SIGTERM); err != nil {
@@ -249,10 +247,12 @@ func (v *ViteServer) waitReady(ctx context.Context, url string, timeout time.Dur
 // such a workspace needs. npm create vite refuses to run in a non-empty
 // directory though, so that case is terminal rather than retried forever.
 func scaffoldIfNeeded(ctx context.Context, workspaceDir string) error {
-	if _, err := os.Stat(filepath.Join(workspaceDir, "package.json")); err == nil {
+	_, err := os.Stat(filepath.Join(workspaceDir, "package.json"))
+	if err == nil {
 		slog.Info("Workspace already has package.json, skipping scaffolding.")
 		return nil
-	} else if !errors.Is(err, fs.ErrNotExist) {
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("failed to inspect workspace for package.json: %w", err)
 	}
 

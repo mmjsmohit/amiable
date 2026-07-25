@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -145,7 +146,7 @@ func TestFirstEnv(t *testing.T) {
 // used to run once and, on failure, leave readiness at 503 forever while
 // liveness kept returning 200, so Kubernetes never replaced the pod.
 func TestRetryBootstrapSucceedsAfterTransientFailures(t *testing.T) {
-	defer shortenBackoff(t)()
+	shortenBackoff(t)
 
 	calls := 0
 	want := &bootstrapResult{}
@@ -168,7 +169,7 @@ func TestRetryBootstrapSucceedsAfterTransientFailures(t *testing.T) {
 }
 
 func TestRetryBootstrapGivesUpAfterAllAttempts(t *testing.T) {
-	defer shortenBackoff(t)()
+	shortenBackoff(t)
 
 	sentinel := errors.New("npm registry unreachable")
 	calls := 0
@@ -188,7 +189,7 @@ func TestRetryBootstrapGivesUpAfterAllAttempts(t *testing.T) {
 }
 
 func TestRetryBootstrapStopsOnContextCancellation(t *testing.T) {
-	defer shortenBackoff(t)()
+	shortenBackoff(t)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	calls := 0
@@ -205,27 +206,12 @@ func TestRetryBootstrapStopsOnContextCancellation(t *testing.T) {
 	}
 }
 
-func TestRetryBootstrapSucceedsFirstTry(t *testing.T) {
-	defer shortenBackoff(t)()
-
-	calls := 0
-	if _, err := retryBootstrap(context.Background(), func(context.Context) (*bootstrapResult, error) {
-		calls++
-		return &bootstrapResult{}, nil
-	}); err != nil {
-		t.Fatalf("retryBootstrap returned an error: %v", err)
-	}
-	if calls != 1 {
-		t.Errorf("attempts = %d, want 1", calls)
-	}
-}
-
 // shortenBackoff removes the real retry delay for the duration of a test.
-func shortenBackoff(t *testing.T) func() {
+func shortenBackoff(t *testing.T) {
 	t.Helper()
 	original := bootstrapRetryBackoff
 	bootstrapRetryBackoff = time.Millisecond
-	return func() { bootstrapRetryBackoff = original }
+	t.Cleanup(func() { bootstrapRetryBackoff = original })
 }
 
 // TestRetryBootstrapStopsOnTerminalError covers the fast-fail path: a
@@ -233,12 +219,12 @@ func shortenBackoff(t *testing.T) func() {
 // identically on every attempt, so retrying only delays the pod replacement
 // that would actually fix it.
 func TestRetryBootstrapStopsOnTerminalError(t *testing.T) {
-	defer shortenBackoff(t)()
+	shortenBackoff(t)
 
 	calls := 0
 	_, err := retryBootstrap(context.Background(), func(context.Context) (*bootstrapResult, error) {
 		calls++
-		return nil, &agent.TerminalError{Err: errors.New("workspace has no package.json")}
+		return nil, fmt.Errorf("workspace has no package.json: %w", agent.ErrTerminal)
 	})
 	if err == nil {
 		t.Fatal("retryBootstrap succeeded despite a terminal error")

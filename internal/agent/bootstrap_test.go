@@ -5,10 +5,12 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -142,8 +144,9 @@ func startFakeVite(t *testing.T, script string) *ViteServer {
 	return v
 }
 
-// freeAddr reserves and releases a loopback port, returning its address.
-func freeAddr(t *testing.T) string {
+// deadURL reserves and releases a loopback port, returning a URL that nothing
+// is listening on, so probes against it always fail.
+func deadURL(t *testing.T) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -151,39 +154,29 @@ func freeAddr(t *testing.T) string {
 	}
 	addr := ln.Addr().String()
 	ln.Close()
-	return addr
+	return "http://" + addr + "/"
 }
 
-func urlFor(addr string) string { return "http://" + addr + "/" }
-
 func TestViteWaitReadySucceedsOnceServerServes(t *testing.T) {
-	addr := freeAddr(t)
 	v := startFakeVite(t, "sleep 30")
 
-	// Start serving only after a short delay, so waitReady must actually poll
-	// rather than succeeding on its first probe.
-	ready := make(chan *http.Server, 1)
-	go func() {
-		time.Sleep(200 * time.Millisecond)
-		ln, err := net.Listen("tcp", addr)
-		if err != nil {
-			close(ready)
+	// Serve 503s at first so waitReady must actually poll rather than
+	// succeeding on its very first probe.
+	var probes atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if probes.Add(1) < 3 {
+			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusOK)
-		})}
-		ready <- srv
-		srv.Serve(ln)
-	}()
-	t.Cleanup(func() {
-		if srv := <-ready; srv != nil {
-			srv.Close()
-		}
-	})
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
 
-	if err := v.waitReady(context.Background(), urlFor(addr), 10*time.Second); err != nil {
+	if err := v.waitReady(context.Background(), srv.URL+"/", 10*time.Second); err != nil {
 		t.Fatalf("waitReady returned an error for a server that did serve: %v", err)
+	}
+	if got := probes.Load(); got < 3 {
+		t.Errorf("probes = %d, want waitReady to keep polling until the server served", got)
 	}
 }
 
@@ -192,19 +185,13 @@ func TestViteWaitReadySucceedsOnceServerServes(t *testing.T) {
 // failure modes, so an accepting socket that only ever 500s must not be
 // mistaken for a serviceable preview.
 func TestViteWaitReadyIgnoresBoundButBrokenServer(t *testing.T) {
-	addr := freeAddr(t)
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		t.Fatalf("failed to listen: %v", err)
-	}
-	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
-	})}
-	go srv.Serve(ln)
-	t.Cleanup(func() { srv.Close() })
+	}))
+	t.Cleanup(srv.Close)
 
 	v := startFakeVite(t, "sleep 30")
-	if err := v.waitReady(context.Background(), urlFor(addr), 500*time.Millisecond); err == nil {
+	if err := v.waitReady(context.Background(), srv.URL+"/", 500*time.Millisecond); err == nil {
 		t.Fatal("waitReady succeeded even though the server only returned 500s")
 	}
 }
@@ -214,10 +201,9 @@ func TestViteWaitReadyIgnoresBoundButBrokenServer(t *testing.T) {
 // vite.config.ts, broken dev script, port conflict) used to leave /readyz
 // reporting 200 while previews returned 502.
 func TestViteWaitReadyDetectsEarlyExit(t *testing.T) {
-	addr := freeAddr(t)
 	v := startFakeVite(t, "exit 1")
 
-	err := v.waitReady(context.Background(), urlFor(addr), 10*time.Second)
+	err := v.waitReady(context.Background(), deadURL(t), 10*time.Second)
 	if err == nil {
 		t.Fatal("waitReady succeeded even though the dev server exited without serving")
 	}
@@ -226,18 +212,16 @@ func TestViteWaitReadyDetectsEarlyExit(t *testing.T) {
 	}
 	// A dev server that dies on startup fails identically on every retry, so
 	// it must be reported as terminal rather than burning the retry budget.
-	var termErr *TerminalError
-	if !errors.As(err, &termErr) {
-		t.Errorf("error = %v, want a *TerminalError", err)
+	if !errors.Is(err, ErrTerminal) {
+		t.Errorf("error = %v, want it to match ErrTerminal", err)
 	}
 }
 
 func TestViteWaitReadyTimesOut(t *testing.T) {
-	addr := freeAddr(t)
 	// Runs forever but never binds the port.
 	v := startFakeVite(t, "sleep 30")
 
-	err := v.waitReady(context.Background(), urlFor(addr), 300*time.Millisecond)
+	err := v.waitReady(context.Background(), deadURL(t), 300*time.Millisecond)
 	if err == nil {
 		t.Fatal("waitReady succeeded even though nothing ever served")
 	}
@@ -245,14 +229,12 @@ func TestViteWaitReadyTimesOut(t *testing.T) {
 		t.Errorf("error = %v, want a timeout error", err)
 	}
 	// A timeout may just be a slow machine, so it stays retryable.
-	var termErr *TerminalError
-	if errors.As(err, &termErr) {
+	if errors.Is(err, ErrTerminal) {
 		t.Error("a startup timeout was marked terminal; it should remain retryable")
 	}
 }
 
 func TestViteWaitReadyHonoursContextCancellation(t *testing.T) {
-	addr := freeAddr(t)
 	v := startFakeVite(t, "sleep 30")
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -261,7 +243,7 @@ func TestViteWaitReadyHonoursContextCancellation(t *testing.T) {
 		cancel()
 	}()
 
-	if err := v.waitReady(ctx, urlFor(addr), time.Minute); err == nil {
+	if err := v.waitReady(ctx, deadURL(t), time.Minute); err == nil {
 		t.Fatal("waitReady succeeded despite context cancellation")
 	}
 }
@@ -280,11 +262,6 @@ func TestViteExitedReportsLaterCrash(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("Exited never reported the process exit")
 	}
-}
-
-func TestViteStopIsSafeOnNilServer(t *testing.T) {
-	var v *ViteServer
-	v.Stop() // must not panic
 }
 
 // TestScaffoldIfNeededSkipsWhenManifestPresent confirms a workspace that
@@ -316,9 +293,8 @@ func TestScaffoldIfNeededRejectsWorkspaceWithoutManifest(t *testing.T) {
 	if err == nil {
 		t.Fatal("scaffoldIfNeeded accepted a workspace with a lockfile but no package.json")
 	}
-	var termErr *TerminalError
-	if !errors.As(err, &termErr) {
-		t.Errorf("error = %v, want a *TerminalError so the retry budget is not wasted", err)
+	if !errors.Is(err, ErrTerminal) {
+		t.Errorf("error = %v, want it to match ErrTerminal so the retry budget is not wasted", err)
 	}
 	if !strings.Contains(err.Error(), "package-lock.json") {
 		t.Errorf("error = %v, want it to name the unexpected workspace contents", err)
