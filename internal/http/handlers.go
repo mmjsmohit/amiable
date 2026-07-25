@@ -177,36 +177,12 @@ func (h *Handlers) CreateProject(w http.ResponseWriter, r *http.Request) {
 
 	// 2. Claim a sandbox from the warm pool and create session mapping if client exists
 	if h.sandboxClient != nil {
-		claimName, err := h.claimSandboxWithEnv(r.Context(), project.ID)
+		session, err := h.provisionSession(r.Context(), project.ID)
 		if err != nil {
-			slog.Error("failed to claim sandbox with PROJECT_ID", "error", err)
+			slog.Error("failed to provision sandbox", "projectId", project.ID, "error", err)
 			http.Error(w, `{"error":"failed to provision sandbox"}`, http.StatusInternalServerError)
 			return
 		}
-
-		sb, err := h.sandboxClient.GetSandbox(r.Context(), claimName, h.config.Namespace)
-		if err != nil {
-			slog.Error("failed to get sandbox handle, cleaning up orphaned claim", "claim", claimName, "error", err)
-			// Best-effort cleanup: delete the orphaned claim so it doesn't leak.
-			_ = h.sandboxClient.DeleteSandbox(r.Context(), claimName, h.config.Namespace)
-			http.Error(w, `{"error":"failed to provision sandbox"}`, http.StatusInternalServerError)
-			return
-		}
-
-		sessionID := fmt.Sprintf("sess-%d", time.Now().UnixNano())
-		session := &Session{
-			ID:            sessionID,
-			ProjectID:     project.ID,
-			SandboxID:     sb.SandboxName(),
-			ClaimName:     sb.ClaimName(),
-			Namespace:     h.config.Namespace,
-			LastHeartbeat: time.Now(),
-			Status:        "running",
-		}
-
-		h.sessionsMu.Lock()
-		h.sessions[sessionID] = session
-		h.sessionsMu.Unlock()
 
 		resp["session_id"] = session.ID
 		resp["sandbox_id"] = session.SandboxID
@@ -278,36 +254,12 @@ func (h *Handlers) CreateSession(w http.ResponseWriter, r *http.Request) {
 		projectID = "default-project"
 	}
 
-	claimName, err := h.claimSandboxWithEnv(ctx, projectID)
+	session, err := h.provisionSession(ctx, projectID)
 	if err != nil {
-		slog.Error("failed to claim sandbox with PROJECT_ID", "error", err)
-		http.Error(w, fmt.Sprintf(`{"error":"failed to provision sandbox: %s"}`, err.Error()), http.StatusInternalServerError)
+		slog.Error("failed to provision sandbox", "projectId", projectID, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("failed to provision sandbox: %s", err.Error()))
 		return
 	}
-
-	sb, err := h.sandboxClient.GetSandbox(ctx, claimName, h.config.Namespace)
-	if err != nil {
-		slog.Error("failed to get sandbox handle, cleaning up orphaned claim", "claim", claimName, "error", err)
-		// Best-effort cleanup: delete the orphaned claim so it doesn't leak.
-		_ = h.sandboxClient.DeleteSandbox(ctx, claimName, h.config.Namespace)
-		http.Error(w, fmt.Sprintf(`{"error":"failed to provision sandbox: %s"}`, err.Error()), http.StatusInternalServerError)
-		return
-	}
-
-	sessionID := fmt.Sprintf("sess-%d", time.Now().UnixNano())
-	session := &Session{
-		ID:            sessionID,
-		ProjectID:     projectID,
-		SandboxID:     sb.SandboxName(),
-		ClaimName:     sb.ClaimName(),
-		Namespace:     h.config.Namespace,
-		LastHeartbeat: time.Now(),
-		Status:        "running",
-	}
-
-	h.sessionsMu.Lock()
-	h.sessions[sessionID] = session
-	h.sessionsMu.Unlock()
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
@@ -413,6 +365,52 @@ func (h *Handlers) SetSandboxOperatingMode(
 	}
 
 	return nil
+}
+
+// writeJSONError writes a JSON-encoded error response, ensuring the message
+// is properly escaped (k8s admission errors often contain quotes/newlines).
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}
+
+// provisionSession claims a sandbox from the warm pool with PROJECT_ID
+// injected, registers the resulting session, and returns it. If the sandbox
+// handle cannot be obtained, the orphaned claim is cleaned up best-effort.
+func (h *Handlers) provisionSession(ctx context.Context, projectID string) (*Session, error) {
+	if h.sandboxClient == nil {
+		return nil, fmt.Errorf("sandbox client is not initialized")
+	}
+
+	claimName, err := h.claimSandboxWithEnv(ctx, projectID)
+	if err != nil {
+		return nil, err
+	}
+
+	sb, err := h.sandboxClient.GetSandbox(ctx, claimName, h.config.Namespace)
+	if err != nil {
+		slog.Error("failed to get sandbox handle, cleaning up orphaned claim", "claim", claimName, "error", err)
+		// Best-effort cleanup: delete the orphaned claim so it doesn't leak.
+		_ = h.sandboxClient.DeleteSandbox(ctx, claimName, h.config.Namespace)
+		return nil, fmt.Errorf("failed to get sandbox handle: %w", err)
+	}
+
+	session := &Session{
+		ID:            fmt.Sprintf("sess-%d", time.Now().UnixNano()),
+		ProjectID:     projectID,
+		SandboxID:     sb.SandboxName(),
+		ClaimName:     sb.ClaimName(),
+		Namespace:     h.config.Namespace,
+		LastHeartbeat: time.Now(),
+		Status:        "running",
+	}
+
+	h.sessionsMu.Lock()
+	h.sessions[session.ID] = session
+	h.sessionsMu.Unlock()
+
+	return session, nil
 }
 
 // claimSandboxWithEnv creates a SandboxClaim with the PROJECT_ID environment
@@ -573,3 +571,26 @@ func (h *Handlers) DeleteProject(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+
+// Readyz reports whether the API is able to serve requests, which means its
+// Postgres pool is reachable. Kubernetes uses it as the readiness probe, so a
+// pod with a broken database connection is removed from Service endpoints
+// instead of answering every request with a 500.
+//
+// Liveness lives at /healthz and deliberately checks nothing, so a transient
+// database outage cannot get every replica restarted at once.
+func (h *Handlers) Readyz(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+
+	if err := h.store.Ping(ctx); err != nil {
+		slog.Warn("readiness check failed", "error", err)
+		w.Header().Set("Retry-After", "5")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		w.Write([]byte("NOT READY"))
+		return
+	}
+
+	w.WriteHeader(http.StatusOK)
+	w.Write([]byte("READY"))
+}

@@ -71,20 +71,24 @@ func main() {
 		log.Fatalf("failed to initialize sandbox client SDK: %v", err)
 	}
 
-	// 4.5. Initialize S3 client for workspace lifecycle (optional)
+	// 4.5. Initialize S3 client for workspace lifecycle. Optional: without
+	// credentials the client is left nil and S3 cleanup on project deletion
+	// is skipped (the handler guards on nil).
 	var s3Client *s3.Client
-	if cfg.S3BucketName != "" {
-		s3Client, err = s3.NewClient(ctx, s3.Config{
+	if cfg.S3AccessKeyID != "" && cfg.S3SecretAccessKey != "" {
+		if c, s3Err := s3.NewClient(ctx, s3.Config{
 			Bucket:    cfg.S3BucketName,
 			Region:    cfg.S3RegionName,
 			Endpoint:  cfg.S3EndpointURL,
 			AccessKey: cfg.S3AccessKeyID,
 			SecretKey: cfg.S3SecretAccessKey,
-		})
-		if err != nil {
-			log.Printf("WARNING: failed to initialize S3 client, workspace cleanup on project deletion disabled: %v", err)
-			s3Client = nil
+		}); s3Err != nil {
+			log.Printf("WARNING: failed to initialize S3 client, workspace cleanup on project deletion disabled: %v", s3Err)
+		} else {
+			s3Client = c
 		}
+	} else {
+		log.Printf("S3 credentials not configured; workspace cleanup on project deletion disabled")
 	}
 
 	// 5. Initialize Handlers
@@ -94,8 +98,12 @@ func main() {
 	go handlers.StartHeartbeatMonitor(ctx)
 
 	// 7. Initialize Router & Middlewares
+	// The CORS allow-list comes from cfg (FRONTEND_URL) so it is validated and
+	// logged alongside the rest of the configuration; an empty value keeps the
+	// permissive "*" development default.
 	router := apihttp.NewRouter(handlers, cfg.JWTSecret)
-	handler := middleware.Recover(middleware.Logging(middleware.CORS(router)))
+	corsOrigins := middleware.ParseOrigins(cfg.FrontendURL)
+	handler := middleware.Recover(middleware.Logging(middleware.CORSWithOrigins(corsOrigins, router)))
 
 	// 8. Server start & graceful shutdown
 	server := &http.Server{

@@ -12,7 +12,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -85,11 +84,15 @@ func main() {
 		llmModel = "gemini-2.5-flash"
 	}
 
-	s3Bucket := os.Getenv("S3_BUCKET")
-	s3Region := os.Getenv("S3_REGION")
-	s3Endpoint := os.Getenv("S3_ENDPOINT")
-	s3AccessKey := os.Getenv("S3_ACCESS_KEY")
-	s3SecretKey := os.Getenv("S3_SECRET_KEY")
+	// S3_BUCKET / S3_REGION / S3_ENDPOINT / S3_ACCESS_KEY / S3_SECRET_KEY are the
+	// canonical names (they are what sandbox-template.yaml injects). The primary
+	// backend's older *_NAME / *_URL / *_ID / *_ACCESS_KEY spellings are accepted
+	// as fallbacks so a single env file works for both services.
+	s3Bucket := firstEnv("S3_BUCKET", "S3_BUCKET_NAME")
+	s3Region := firstEnv("S3_REGION", "S3_REGION_NAME")
+	s3Endpoint := firstEnv("S3_ENDPOINT", "S3_ENDPOINT_URL")
+	s3AccessKey := firstEnv("S3_ACCESS_KEY", "S3_ACCESS_KEY_ID")
+	s3SecretKey := firstEnv("S3_SECRET_KEY", "S3_SECRET_ACCESS_KEY")
 
 	// 2. Initialize S3 client if config is provided
 	var s3Client *s3.Client
@@ -312,16 +315,21 @@ func main() {
 	// for production-grade conversation visibility from the Primary Backend.
 	if s3Client != nil {
 		slog.Info("Uploading workspace backup to S3/R2...", "projectId", projectID)
-		uploadCtx, uploadCancel := context.WithTimeout(context.Background(), 20*time.Second)
-		if err := s3Client.UploadWorkspace(uploadCtx, projectID, workspaceDir); err != nil {
-			slog.Error("Failed to upload workspace backup to S3/R2 during shutdown", "error", err)
-		} else {
-			slog.Info("Workspace backup completed successfully")
-		}
-		uploadCancel()
+		syncWorkspace(s3Client, projectID, workspaceDir)
 	}
 
 	slog.Info("Secondary Backend exited cleanly.")
+}
+
+// firstEnv returns the value of the first non-empty variable in keys, which are
+// listed in order of preference, or "" if none is set.
+func firstEnv(keys ...string) string {
+	for _, key := range keys {
+		if v := os.Getenv(key); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // bootstrapWorkspace performs the slow, failure-prone workspace setup:
@@ -387,9 +395,27 @@ func writeReadiness(w http.ResponseWriter, ready bool) {
 	w.Write([]byte("OK"))
 }
 
+const (
+	periodicSyncInterval = 5 * time.Minute
+	s3UploadTimeout      = 20 * time.Second
+)
+
+// syncWorkspace uploads the workspace to S3 with a bounded timeout, logging
+// the outcome. Shared by the periodic sync and the shutdown path.
+func syncWorkspace(s3Client *s3.Client, projectID, workspaceDir string) {
+	ctx, cancel := context.WithTimeout(context.Background(), s3UploadTimeout)
+	defer cancel()
+
+	if err := s3Client.UploadWorkspace(ctx, projectID, workspaceDir); err != nil {
+		slog.Error("S3 workspace sync failed", "projectId", projectID, "error", err)
+		return
+	}
+	slog.Info("S3 workspace sync completed", "projectId", projectID)
+}
+
 // startPeriodicSync launches a background goroutine that uploads the workspace
-// to S3 every 5 minutes as a safety net against crashes (OOM kills, node
-// evictions) that bypass graceful teardown. Returns a stop function that blocks
+// to S3 periodically as a safety net against crashes (OOM kills, node
+// evictions) that bypass graceful teardown. The returned stop function blocks
 // until any in-flight upload completes, preventing a race with the shutdown
 // upload.
 func startPeriodicSync(workspaceDir, projectID string, s3Client *s3.Client) func() {
@@ -397,32 +423,26 @@ func startPeriodicSync(workspaceDir, projectID string, s3Client *s3.Client) func
 		return func() {}
 	}
 
-	var wg sync.WaitGroup
-	ticker := time.NewTicker(5 * time.Minute)
 	done := make(chan struct{})
+	stopped := make(chan struct{})
 
-	wg.Add(1)
 	go func() {
-		defer wg.Done()
+		defer close(stopped)
+		ticker := time.NewTicker(periodicSyncInterval)
+		defer ticker.Stop()
+
 		for {
 			select {
 			case <-done:
-				ticker.Stop()
 				return
 			case <-ticker.C:
-				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-				if err := s3Client.UploadWorkspace(ctx, projectID, workspaceDir); err != nil {
-					slog.Error("periodic S3 sync failed", "error", err)
-				} else {
-					slog.Debug("periodic S3 sync completed", "projectId", projectID)
-				}
-				cancel()
+				syncWorkspace(s3Client, projectID, workspaceDir)
 			}
 		}
 	}()
 
 	return func() {
 		close(done)
-		wg.Wait()
+		<-stopped
 	}
 }

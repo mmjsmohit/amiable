@@ -13,10 +13,44 @@ import (
 	"github.com/mmjsmohit/amiable/internal/s3"
 )
 
+// npmCmd builds an npm command rooted at dir with stdout/stderr wired through.
+func npmCmd(ctx context.Context, dir string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "npm", args...)
+	cmd.Dir = dir
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd
+}
+
+// restoreNodeModulesCache attempts to restore node_modules from the S3 cache
+// keyed by the package-lock.json hash. It returns the lockfile hash (empty if
+// unavailable) and whether the cache was successfully restored.
+func restoreNodeModulesCache(ctx context.Context, projectID, workspaceDir string, s3Client *s3.Client) (string, bool) {
+	if s3Client == nil {
+		return "", false
+	}
+
+	lockHash, err := s3.PackageLockHash(workspaceDir)
+	if err != nil {
+		slog.Debug("package-lock.json unavailable, node_modules caching disabled", "error", err)
+		return "", false
+	}
+
+	restored, err := s3Client.RestoreNodeModules(ctx, projectID, workspaceDir, lockHash)
+	if err != nil {
+		slog.Warn("failed to restore node_modules from cache, falling back to npm install", "error", err)
+		return lockHash, false
+	}
+
+	return lockHash, restored
+}
+
 // Bootstrap initializes the workspace by downloading the S3 tarball if it exists.
-// Otherwise, it scaffolds a fresh Vite React+TS app. It always runs npm install
-// and patches the Vite config for hostname support (nip.io routing), then starts
-// the Vite dev server on port 3000 in the background and returns its Cmd reference.
+// Otherwise, it scaffolds a fresh Vite React+TS app. Dependencies are restored
+// from the S3 node_modules cache when the package-lock.json hash matches,
+// otherwise npm install runs and the result is cached. It then patches the Vite
+// config for hostname support (nip.io routing) and starts the Vite dev server on
+// port 3000 in the background, returning its Cmd reference.
 func Bootstrap(ctx context.Context, projectID string, workspaceDir string, s3Client *s3.Client) (*exec.Cmd, error) {
 	// 1. Ensure workspace directory exists
 	if err := os.MkdirAll(workspaceDir, 0755); err != nil {
@@ -33,7 +67,7 @@ func Bootstrap(ctx context.Context, projectID string, workspaceDir string, s3Cli
 		}
 	}
 
-	if exists && s3Client != nil {
+	if exists {
 		// Download and extract S3 tarball
 		slog.Info("Found existing workspace in S3, rehydrating...", "projectId", projectID)
 		if err := s3Client.DownloadWorkspace(ctx, projectID, workspaceDir); err != nil {
@@ -43,13 +77,8 @@ func Bootstrap(ctx context.Context, projectID string, workspaceDir string, s3Cli
 		slog.Info("No existing workspace found in S3, bootstrapping fresh React+TypeScript project", "projectId", projectID)
 		// Check if the workspace is already scaffolded (e.g. non-empty and has package.json)
 		if _, err := os.Stat(filepath.Join(workspaceDir, "package.json")); os.IsNotExist(err) {
-			// Run npm create vite@latest
 			slog.Info("Running npm create vite...")
-			cmd := exec.CommandContext(ctx, "npm", "create", "vite@latest", ".", "--", "--template", "react-ts")
-			cmd.Dir = workspaceDir
-			cmd.Stdout = os.Stdout
-			cmd.Stderr = os.Stderr
-			if err := cmd.Run(); err != nil {
+			if err := npmCmd(ctx, workspaceDir, "create", "vite@latest", ".", "--", "--template", "react-ts").Run(); err != nil {
 				return nil, fmt.Errorf("failed to run npm create vite: %w", err)
 			}
 		} else {
@@ -57,31 +86,15 @@ func Bootstrap(ctx context.Context, projectID string, workspaceDir string, s3Cli
 		}
 	}
 
-	// 3. Restore node_modules from S3 cache if the package-lock.json hash
-	// matches a previously uploaded tarball. If not, run npm install and
-	// cache the result for the next bootstrap.
-	lockHash := ""
-	restored := false
-	if s3Client != nil {
-		if h, err := s3.PackageLockHash(workspaceDir); err == nil {
-			lockHash = h
-			var restoreErr error
-			restored, restoreErr = s3Client.RestoreNodeModules(ctx, projectID, workspaceDir, lockHash)
-			if restoreErr != nil {
-				slog.Warn("failed to restore node_modules from cache, falling back to npm install", "error", restoreErr)
-			}
-		}
-	}
-
+	// 3. Restore node_modules from the S3 cache when the package-lock.json hash
+	// matches a previously uploaded tarball; otherwise run npm install and cache
+	// the result for the next bootstrap.
+	lockHash, restored := restoreNodeModulesCache(ctx, projectID, workspaceDir, s3Client)
 	if restored {
 		slog.Info("Restored node_modules from S3 cache, skipping npm install", "projectId", projectID)
 	} else {
 		slog.Info("Running npm install...")
-		cmdInstall := exec.CommandContext(ctx, "npm", "install")
-		cmdInstall.Dir = workspaceDir
-		cmdInstall.Stdout = os.Stdout
-		cmdInstall.Stderr = os.Stderr
-		if err := cmdInstall.Run(); err != nil {
+		if err := npmCmd(ctx, workspaceDir, "install").Run(); err != nil {
 			return nil, fmt.Errorf("failed to run npm install: %w", err)
 		}
 
@@ -116,6 +129,17 @@ func Bootstrap(ctx context.Context, projectID string, workspaceDir string, s3Cli
 	return cmdVite, nil
 }
 
+var (
+	serverBlockRe  = regexp.MustCompile(`(server:\s*\{)`)
+	defineConfigRe = regexp.MustCompile(`(defineConfig\(\{)`)
+)
+
+// serverBlock is inserted into vite.config.ts when no server block exists.
+// Indentation matches the Vite template's 2-space style.
+const serverBlock = `  server: {
+    allowedHosts: true,
+  },`
+
 // patchViteConfig modifies the generated vite.config.ts to accept traffic
 // from nip.io subdomains when routed through the Sandbox Router.
 func patchViteConfig(workspaceDir string) error {
@@ -127,34 +151,20 @@ func patchViteConfig(workspaceDir string) error {
 
 	content := string(data)
 
-	// If allowedHosts is already configured, skip patching.
+	// If allowedHosts is already configured, skip patching (idempotent).
 	if strings.Contains(content, "allowedHosts") {
 		return nil
 	}
 
-	// Insert allowedHosts into the server config. Handle both existing
-	// server blocks and define blocks without a server block.
-	const allowedHostsSnippet = `    server: {
-      allowedHosts: true,
-    },
-`
-
-	if strings.Contains(content, "server:") {
-		// There's already a server block — insert allowedHosts into it.
-		// Insert after "server: {" (handling whitespace variance).
-		re := regexp.MustCompile(`(server:\s*\{)`)
-		content = re.ReplaceAllString(content, `${1}
-      allowedHosts: true,`)
-	} else if idx := strings.Index(content, "plugins:"); idx != -1 {
-		// No server block — insert one before plugins.
-		content = content[:idx] + allowedHostsSnippet + content[idx:]
-	} else {
-		// No plugins either — prepend to defineConfig object.
-		re := regexp.MustCompile(`(defineConfig\(\{)`)
-		content = re.ReplaceAllString(content, `${1}
-    server: {
-      allowedHosts: true,
-    },`)
+	switch {
+	case serverBlockRe.MatchString(content):
+		// A server block already exists — add the allowedHosts key to it.
+		content = serverBlockRe.ReplaceAllString(content, "${1}\n    allowedHosts: true,")
+	case defineConfigRe.MatchString(content):
+		// No server block — insert a whole one at the top of defineConfig({...}).
+		content = defineConfigRe.ReplaceAllString(content, "${1}\n"+serverBlock)
+	default:
+		return fmt.Errorf("could not locate a defineConfig or server block to patch")
 	}
 
 	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {

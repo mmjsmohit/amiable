@@ -6,9 +6,11 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -71,7 +73,7 @@ func (c *Client) UploadWorkspace(ctx context.Context, projectID string, srcDir s
 		return fmt.Errorf("failed to compress workspace: %w", err)
 	}
 
-	key := fmt.Sprintf("projects/%s/workspace.tar.gz", projectID)
+	key := workspaceKey(projectID)
 	_, err := c.s3Client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket: &c.bucket,
 		Key:    &key,
@@ -86,7 +88,7 @@ func (c *Client) UploadWorkspace(ctx context.Context, projectID string, srcDir s
 
 // DownloadWorkspace downloads workspace.tar.gz from S3 and extracts it to destDir
 func (c *Client) DownloadWorkspace(ctx context.Context, projectID string, destDir string) error {
-	key := fmt.Sprintf("projects/%s/workspace.tar.gz", projectID)
+	key := workspaceKey(projectID)
 	output, err := c.s3Client.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: &c.bucket,
 		Key:    &key,
@@ -107,11 +109,28 @@ func (c *Client) DownloadWorkspace(ctx context.Context, projectID string, destDi
 	return nil
 }
 
+// workspaceKey returns the S3 key for a project's workspace tarball.
+func workspaceKey(projectID string) string {
+	return fmt.Sprintf("projects/%s/workspace.tar.gz", projectID)
+}
+
+// nodeModulesPrefix returns the S3 key prefix under which a project's
+// cached node_modules tarballs are stored.
+func nodeModulesPrefix(projectID string) string {
+	return fmt.Sprintf("projects/%s/node_modules/", projectID)
+}
+
+// nodeModulesKey returns the S3 key for a project's cached node_modules
+// tarball for a specific package-lock.json hash.
+func nodeModulesKey(projectID, lockHash string) string {
+	return nodeModulesPrefix(projectID) + lockHash + ".tar.gz"
+}
+
 // DeleteWorkspace removes the workspace tarball and all cached node_modules
-// objects from S3 for the given projectID. Returns nil if any object does not exist.
+// objects from S3 for the given projectID. Missing objects are not an error.
 func (c *Client) DeleteWorkspace(ctx context.Context, projectID string) error {
 	// Delete the workspace tarball.
-	key := fmt.Sprintf("projects/%s/workspace.tar.gz", projectID)
+	key := workspaceKey(projectID)
 	if _, err := c.s3Client.DeleteObject(ctx, &s3.DeleteObjectInput{
 		Bucket: &c.bucket,
 		Key:    &key,
@@ -120,8 +139,7 @@ func (c *Client) DeleteWorkspace(ctx context.Context, projectID string) error {
 	}
 
 	// Delete all cached node_modules tarballs under the project prefix.
-	nodeModulesPrefix := fmt.Sprintf("projects/%s/node_modules/", projectID)
-	if err := c.deleteObjectsByPrefix(ctx, nodeModulesPrefix); err != nil {
+	if err := c.deleteObjectsByPrefix(ctx, nodeModulesPrefix(projectID)); err != nil {
 		return fmt.Errorf("failed to cleanup cached node_modules: %w", err)
 	}
 
@@ -136,9 +154,9 @@ func (c *Client) deleteObjectsByPrefix(ctx context.Context, prefix string) error
 		Prefix: &prefix,
 	})
 	if err != nil {
-		if isNotFoundError(err) {
-			return nil
-		}
+		// ListObjectsV2 returns empty Contents for a nonexistent prefix rather
+		// than a not-found error, so any error here is a real failure
+		// (e.g. NoSuchBucket) and must not be swallowed.
 		return fmt.Errorf("failed to list objects for prefix %q: %w", prefix, err)
 	}
 
@@ -191,7 +209,7 @@ func PackageLockHash(workspaceDir string) (string, error) {
 		return "", fmt.Errorf("failed to read package-lock.json: %w", err)
 	}
 	h := sha256.Sum256(data)
-	return fmt.Sprintf("%x", h), nil
+	return hex.EncodeToString(h[:]), nil
 }
 
 // CacheNodeModules compresses node_modules and uploads it to S3 under a key
@@ -203,26 +221,26 @@ func (c *Client) CacheNodeModules(ctx context.Context, projectID, workspaceDir, 
 	}
 
 	nodeModulesDir := filepath.Join(workspaceDir, "node_modules")
-	if _, err := os.Stat(nodeModulesDir); os.IsNotExist(err) {
-		return nil // nothing to cache
+	if _, err := os.Stat(nodeModulesDir); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil // nothing to cache
+		}
+		return fmt.Errorf("failed to stat node_modules: %w", err)
 	}
 
+	// tarGzAll keeps nested node_modules directories, which npm retains when
+	// version conflicts prevent hoisting. TarGz would strip them.
 	var buf bytes.Buffer
-	// Use tarGzAll to include nested node_modules directories that npm keeps
-	// when version conflicts prevent hoisting. The workspace TarGz function
-	// deliberately excludes node_modules — that's correct for workspace
-	// backups but wrong here.
 	if err := tarGzAll(nodeModulesDir, &buf); err != nil {
 		return fmt.Errorf("failed to compress node_modules: %w", err)
 	}
 
-	key := fmt.Sprintf("projects/%s/node_modules/%s.tar.gz", projectID, lockHash)
-	_, err := c.s3Client.PutObject(ctx, &s3.PutObjectInput{
+	key := nodeModulesKey(projectID, lockHash)
+	if _, err := c.s3Client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket: &c.bucket,
 		Key:    &key,
 		Body:   bytes.NewReader(buf.Bytes()),
-	})
-	if err != nil {
+	}); err != nil {
 		return fmt.Errorf("failed to upload node_modules cache: %w", err)
 	}
 
@@ -237,7 +255,7 @@ func (c *Client) RestoreNodeModules(ctx context.Context, projectID, workspaceDir
 		return false, nil
 	}
 
-	key := fmt.Sprintf("projects/%s/node_modules/%s.tar.gz", projectID, lockHash)
+	key := nodeModulesKey(projectID, lockHash)
 	output, err := c.s3Client.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: &c.bucket,
 		Key:    &key,
@@ -267,7 +285,7 @@ func (c *Client) RestoreNodeModules(ctx context.Context, projectID, workspaceDir
 
 // WorkspaceExists checks if the workspace tarball exists in S3 for the given projectID
 func (c *Client) WorkspaceExists(ctx context.Context, projectID string) (bool, error) {
-	key := fmt.Sprintf("projects/%s/workspace.tar.gz", projectID)
+	key := workspaceKey(projectID)
 	_, err := c.s3Client.HeadObject(ctx, &s3.HeadObjectInput{
 		Bucket: &c.bucket,
 		Key:    &key,
@@ -281,12 +299,30 @@ func (c *Client) WorkspaceExists(ctx context.Context, projectID string) (bool, e
 	return true, nil
 }
 
-// TarGz compresses srcDir into writer
+// TarGz compresses srcDir into writer, excluding node_modules and .git.
 func TarGz(srcDir string, writer io.Writer) error {
+	return tarGz(srcDir, writer, "node_modules", ".git")
+}
+
+// tarGzAll compresses srcDir into writer, excluding only .git. Used by
+// CacheNodeModules so nested node_modules (kept by npm when version
+// conflicts prevent hoisting) are included in the cache.
+func tarGzAll(srcDir string, writer io.Writer) error {
+	return tarGz(srcDir, writer, ".git")
+}
+
+// tarGz walks srcDir and writes a gzipped tar archive to writer, skipping
+// any path containing one of excludeDirs as a path component.
+func tarGz(srcDir string, writer io.Writer, excludeDirs ...string) error {
 	gw := gzip.NewWriter(writer)
 	defer gw.Close()
 	tw := tar.NewWriter(gw)
 	defer tw.Close()
+
+	excluded := make(map[string]bool, len(excludeDirs))
+	for _, d := range excludeDirs {
+		excluded[d] = true
+	}
 
 	// Clean srcDir path to ensure relative pathing works properly
 	srcDir = filepath.Clean(srcDir)
@@ -304,71 +340,8 @@ func TarGz(srcDir string, writer io.Writer) error {
 			return nil
 		}
 
-		// Exclude node_modules and .git directories
-		parts := strings.Split(rel, string(filepath.Separator))
-		for _, part := range parts {
-			if part == "node_modules" || part == ".git" {
-				if info.IsDir() {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-		}
-
-		header, err := tar.FileInfoHeader(info, info.Name())
-		if err != nil {
-			return err
-		}
-
-		header.Name = filepath.ToSlash(rel)
-
-		if err := tw.WriteHeader(header); err != nil {
-			return err
-		}
-
-		if info.Mode().IsDir() {
-			return nil
-		}
-
-		file, err := os.Open(path)
-		if err != nil {
-			return err
-		}
-		defer file.Close()
-
-		_, err = io.Copy(tw, file)
-		return err
-	})
-}
-
-// tarGzAll compresses srcDir into writer. Unlike TarGz, it does NOT exclude
-// node_modules directories. This is used by CacheNodeModules so that nested
-// node_modules (from npm version conflicts) are properly cached.
-func tarGzAll(srcDir string, writer io.Writer) error {
-	gw := gzip.NewWriter(writer)
-	defer gw.Close()
-	tw := tar.NewWriter(gw)
-	defer tw.Close()
-
-	srcDir = filepath.Clean(srcDir)
-
-	return filepath.Walk(srcDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-
-		rel, err := filepath.Rel(srcDir, path)
-		if err != nil {
-			return err
-		}
-		if rel == "." {
-			return nil
-		}
-
-		// Exclude .git directories only (node_modules is excluded by TarGz but NOT here).
-		parts := strings.Split(rel, string(filepath.Separator))
-		for _, part := range parts {
-			if part == ".git" {
+		for _, part := range strings.Split(rel, string(filepath.Separator)) {
+			if excluded[part] {
 				if info.IsDir() {
 					return filepath.SkipDir
 				}
