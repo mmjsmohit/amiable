@@ -1,11 +1,17 @@
 package main
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/mmjsmohit/amiable/internal/agent"
 )
 
 // TestWriteReadiness covers the readiness gate behind /healthz and /readyz.
@@ -132,4 +138,115 @@ func TestFirstEnv(t *testing.T) {
 			t.Fatalf("firstEnv = %q, want empty", got)
 		}
 	})
+}
+
+// TestRetryBootstrapSucceedsAfterTransientFailures is the regression test for a
+// transient S3 or npm-registry error permanently wedging a sandbox: bootstrap
+// used to run once and, on failure, leave readiness at 503 forever while
+// liveness kept returning 200, so Kubernetes never replaced the pod.
+func TestRetryBootstrapSucceedsAfterTransientFailures(t *testing.T) {
+	defer shortenBackoff(t)()
+
+	calls := 0
+	want := &bootstrapResult{}
+	got, err := retryBootstrap(context.Background(), func(context.Context) (*bootstrapResult, error) {
+		calls++
+		if calls < bootstrapAttempts {
+			return nil, errors.New("transient S3 failure")
+		}
+		return want, nil
+	})
+	if err != nil {
+		t.Fatalf("retryBootstrap returned an error despite a later success: %v", err)
+	}
+	if got != want {
+		t.Error("retryBootstrap did not return the successful result")
+	}
+	if calls != bootstrapAttempts {
+		t.Errorf("attempts = %d, want %d", calls, bootstrapAttempts)
+	}
+}
+
+func TestRetryBootstrapGivesUpAfterAllAttempts(t *testing.T) {
+	defer shortenBackoff(t)()
+
+	sentinel := errors.New("npm registry unreachable")
+	calls := 0
+	_, err := retryBootstrap(context.Background(), func(context.Context) (*bootstrapResult, error) {
+		calls++
+		return nil, sentinel
+	})
+	if err == nil {
+		t.Fatal("retryBootstrap succeeded despite every attempt failing")
+	}
+	if !errors.Is(err, sentinel) {
+		t.Errorf("error = %v, want it to wrap the underlying failure", err)
+	}
+	if calls != bootstrapAttempts {
+		t.Errorf("attempts = %d, want exactly %d (bounded retries)", calls, bootstrapAttempts)
+	}
+}
+
+func TestRetryBootstrapStopsOnContextCancellation(t *testing.T) {
+	defer shortenBackoff(t)()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	calls := 0
+	_, err := retryBootstrap(ctx, func(context.Context) (*bootstrapResult, error) {
+		calls++
+		cancel()
+		return nil, errors.New("failure during teardown")
+	})
+	if err == nil {
+		t.Fatal("retryBootstrap succeeded despite cancellation")
+	}
+	if calls != 1 {
+		t.Errorf("attempts = %d, want 1 (cancellation must stop retrying)", calls)
+	}
+}
+
+func TestRetryBootstrapSucceedsFirstTry(t *testing.T) {
+	defer shortenBackoff(t)()
+
+	calls := 0
+	if _, err := retryBootstrap(context.Background(), func(context.Context) (*bootstrapResult, error) {
+		calls++
+		return &bootstrapResult{}, nil
+	}); err != nil {
+		t.Fatalf("retryBootstrap returned an error: %v", err)
+	}
+	if calls != 1 {
+		t.Errorf("attempts = %d, want 1", calls)
+	}
+}
+
+// shortenBackoff removes the real retry delay for the duration of a test.
+func shortenBackoff(t *testing.T) func() {
+	t.Helper()
+	original := bootstrapRetryBackoff
+	bootstrapRetryBackoff = time.Millisecond
+	return func() { bootstrapRetryBackoff = original }
+}
+
+// TestRetryBootstrapStopsOnTerminalError covers the fast-fail path: a
+// deterministic failure (unusable workspace, broken dev script) fails
+// identically on every attempt, so retrying only delays the pod replacement
+// that would actually fix it.
+func TestRetryBootstrapStopsOnTerminalError(t *testing.T) {
+	defer shortenBackoff(t)()
+
+	calls := 0
+	_, err := retryBootstrap(context.Background(), func(context.Context) (*bootstrapResult, error) {
+		calls++
+		return nil, &agent.TerminalError{Err: errors.New("workspace has no package.json")}
+	})
+	if err == nil {
+		t.Fatal("retryBootstrap succeeded despite a terminal error")
+	}
+	if calls != 1 {
+		t.Errorf("attempts = %d, want 1 (a terminal error must not be retried)", calls)
+	}
+	if !strings.Contains(err.Error(), "unrecoverable") {
+		t.Errorf("error = %v, want it to be reported as unrecoverable", err)
+	}
 }

@@ -2,16 +2,36 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/mmjsmohit/amiable/internal/s3"
 )
+
+// TerminalError marks a bootstrap failure that cannot succeed on a retry —
+// a malformed workspace, an unusable vite config, a broken dev script. Callers
+// use it to skip the retry budget and fail fast, since retrying a deterministic
+// failure only delays the pod replacement that will actually fix it.
+type TerminalError struct{ Err error }
+
+func (e *TerminalError) Error() string { return e.Err.Error() }
+func (e *TerminalError) Unwrap() error { return e.Err }
+
+// terminal wraps err so bootstrapWithRetry stops immediately.
+func terminal(format string, args ...any) error {
+	return &TerminalError{Err: fmt.Errorf(format, args...)}
+}
 
 // npmCmd builds an npm command rooted at dir with stdout/stderr wired through.
 func npmCmd(ctx context.Context, dir string, args ...string) *exec.Cmd {
@@ -50,8 +70,8 @@ func restoreNodeModulesCache(ctx context.Context, projectID, workspaceDir string
 // from the S3 node_modules cache when the package-lock.json hash matches,
 // otherwise npm install runs and the result is cached. It then patches the Vite
 // config for hostname support (nip.io routing) and starts the Vite dev server on
-// port 3000 in the background, returning its Cmd reference.
-func Bootstrap(ctx context.Context, projectID string, workspaceDir string, s3Client *s3.Client) (*exec.Cmd, error) {
+// port 3000, returning only once that server is actually accepting connections.
+func Bootstrap(ctx context.Context, projectID string, workspaceDir string, s3Client *s3.Client) (*ViteServer, error) {
 	// 1. Ensure workspace directory exists
 	if err := os.MkdirAll(workspaceDir, 0755); err != nil {
 		return nil, fmt.Errorf("failed to create workspace dir: %w", err)
@@ -73,16 +93,16 @@ func Bootstrap(ctx context.Context, projectID string, workspaceDir string, s3Cli
 		if err := s3Client.DownloadWorkspace(ctx, projectID, workspaceDir); err != nil {
 			return nil, fmt.Errorf("failed to download workspace from S3: %w", err)
 		}
+		// A rehydrated tarball is not guaranteed to be a usable project: a
+		// workspace holding only package-lock.json used to be treated as
+		// "already scaffolded", and npm run dev then failed with ENOENT.
+		if err := scaffoldIfNeeded(ctx, workspaceDir); err != nil {
+			return nil, err
+		}
 	} else {
 		slog.Info("No existing workspace found in S3, bootstrapping fresh React+TypeScript project", "projectId", projectID)
-		// Check if the workspace is already scaffolded (e.g. non-empty and has package.json)
-		if _, err := os.Stat(filepath.Join(workspaceDir, "package.json")); os.IsNotExist(err) {
-			slog.Info("Running npm create vite...")
-			if err := npmCmd(ctx, workspaceDir, "create", "vite@latest", ".", "--", "--template", "react-ts").Run(); err != nil {
-				return nil, fmt.Errorf("failed to run npm create vite: %w", err)
-			}
-		} else {
-			slog.Info("Workspace already has package.json, skipping scaffolding.")
+		if err := scaffoldIfNeeded(ctx, workspaceDir); err != nil {
+			return nil, err
 		}
 	}
 
@@ -114,9 +134,9 @@ func Bootstrap(ctx context.Context, projectID string, workspaceDir string, s3Cli
 		slog.Warn("failed to patch vite.config.ts for hostname support, preview may not work through router", "error", err)
 	}
 
-	// 5. Start Vite dev server in the background
+	// 5. Start Vite dev server in the background and wait for it to serve.
 	slog.Info("Starting Vite dev server...")
-	cmdVite := exec.Command("npm", "run", "dev", "--", "--host", "0.0.0.0", "--port", "3000")
+	cmdVite := exec.Command("npm", "run", "dev", "--", "--host", viteHost, "--port", vitePort)
 	cmdVite.Dir = workspaceDir
 	cmdVite.Stdout = os.Stdout
 	cmdVite.Stderr = os.Stderr
@@ -125,8 +145,149 @@ func Bootstrap(ctx context.Context, projectID string, workspaceDir string, s3Cli
 		return nil, fmt.Errorf("failed to start Vite dev server: %w", err)
 	}
 
-	slog.Info("Vite dev server started on port 3000")
-	return cmdVite, nil
+	// Start only proves the process was spawned. A restored vite.config.ts that
+	// fails to parse, a broken dev script, or a port conflict all let the
+	// process exit moments later. Wait until the dev server actually serves a
+	// request before reporting success, so readiness is never set while
+	// previews would still 502.
+	vite := newViteServer(cmdVite)
+	if err := vite.waitReady(ctx, viteProbeURL, viteReadyTimeout); err != nil {
+		vite.Stop()
+		return nil, err
+	}
+
+	slog.Info("Vite dev server started and serving requests", "port", vitePort)
+	return vite, nil
+}
+
+const (
+	// viteHost and vitePort are passed to the dev server in Bootstrap.
+	// viteProbeURL must stay in step with them: it is what waitReady polls to
+	// decide the server is serviceable. Note that --host 0.0.0.0 binds IPv4
+	// only, hence the explicit 127.0.0.1 (not localhost, which may resolve to
+	// ::1 first) in the probe URL.
+	viteHost     = "0.0.0.0"
+	vitePort     = "3000"
+	viteProbeURL = "http://127.0.0.1:" + vitePort + "/"
+
+	// viteReadyTimeout bounds how long we wait for the dev server to serve.
+	viteReadyTimeout = 90 * time.Second
+	// vitePollInterval is how often the dev server is probed while waiting.
+	vitePollInterval = 250 * time.Millisecond
+)
+
+// ViteServer is a running Vite dev server. It owns the single permitted
+// exec.Cmd.Wait call, exposing the result over Exited so callers can both wait
+// for startup and keep monitoring the process afterwards: a dev server that
+// crashes later must drop the sandbox back out of readiness rather than leave
+// /readyz reporting 200 forever.
+type ViteServer struct {
+	cmd    *exec.Cmd
+	exited chan error
+}
+
+func newViteServer(cmd *exec.Cmd) *ViteServer {
+	v := &ViteServer{cmd: cmd, exited: make(chan error, 1)}
+	go func() { v.exited <- cmd.Wait() }()
+	return v
+}
+
+// Exited yields the process's exit error exactly once, when it terminates.
+func (v *ViteServer) Exited() <-chan error { return v.exited }
+
+// Stop terminates the dev server if it is still running, preferring SIGTERM.
+func (v *ViteServer) Stop() {
+	if v == nil || v.cmd == nil || v.cmd.Process == nil {
+		return
+	}
+	if err := v.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		v.cmd.Process.Kill()
+	}
+}
+
+// waitReady blocks until url serves a non-5xx response, the process exits, ctx
+// is cancelled, or timeout elapses. Watching the process concurrently means a
+// dev server that dies during startup is reported immediately rather than after
+// the full timeout.
+//
+// An HTTP request rather than a bare TCP dial is deliberate: Vite binds the
+// port before it has finished evaluating the config in some failure modes, so a
+// successful connection does not prove the server will actually serve the
+// preview.
+func (v *ViteServer) waitReady(ctx context.Context, url string, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	client := &http.Client{Timeout: vitePollInterval * 4}
+
+	ticker := time.NewTicker(vitePollInterval)
+	defer ticker.Stop()
+
+	for {
+		if serving(ctx, client, url) {
+			return nil
+		}
+
+		select {
+		case waitErr := <-v.exited:
+			// The process died rather than failing to come up in time: a
+			// broken dev script or an unparseable vite.config.ts. Retrying
+			// cannot help, unlike a timeout, which may just be a slow machine.
+			return terminal("vite dev server exited during startup: %v", waitErr)
+		case <-ctx.Done():
+			return fmt.Errorf("vite dev server did not serve %s within %s: %w", url, timeout, ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+// scaffoldIfNeeded runs npm create vite when the workspace has no package.json.
+//
+// Detection keys on package.json specifically, not on the directory being
+// non-empty: an S3 tarball can restore a workspace that holds a lockfile,
+// node_modules or stray files but no manifest, and scaffolding is exactly what
+// such a workspace needs. npm create vite refuses to run in a non-empty
+// directory though, so that case is terminal rather than retried forever.
+func scaffoldIfNeeded(ctx context.Context, workspaceDir string) error {
+	if _, err := os.Stat(filepath.Join(workspaceDir, "package.json")); err == nil {
+		slog.Info("Workspace already has package.json, skipping scaffolding.")
+		return nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("failed to inspect workspace for package.json: %w", err)
+	}
+
+	entries, err := os.ReadDir(workspaceDir)
+	if err != nil {
+		return fmt.Errorf("failed to read workspace directory: %w", err)
+	}
+	if len(entries) > 0 {
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		return terminal("workspace has no package.json but is not empty (%s), so it can neither be scaffolded nor started; it must be repaired or reset", strings.Join(names, ", "))
+	}
+
+	slog.Info("Running npm create vite...")
+	if err := npmCmd(ctx, workspaceDir, "create", "vite@latest", ".", "--", "--template", "react-ts").Run(); err != nil {
+		return fmt.Errorf("failed to run npm create vite: %w", err)
+	}
+	return nil
+}
+
+// serving reports whether url answers with a non-5xx status.
+func serving(ctx context.Context, client *http.Client, url string) bool {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return false
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, resp.Body)
+	return resp.StatusCode < 500
 }
 
 var (

@@ -48,17 +48,23 @@ spec:
           # soon as it starts, and the Sandbox Router forwards preview traffic
           # to a sandbox with nothing listening on 3000 (surfaces as a 502).
           # failureThreshold x periodSeconds must exceed the worst-case
-          # bootstrap, which the agent caps at 5 minutes (60 x 5s = 300s).
+          # bootstrap. The agent retries bootstrap up to 3 times at 3 minutes
+          # each plus 10s+20s backoff = 570s worst case, so 120 x 5s = 600s
+          # keeps the probe budget just above it. Changing either budget means
+          # revisiting the other (see bootstrapAttempts in
+          # cmd/secondary-backend/main.go).
           readinessProbe:
             httpGet:
               path: /readyz
               port: 5000
             initialDelaySeconds: 5
             periodSeconds: 5
-            failureThreshold: 60
+            failureThreshold: 120
           # Liveness only checks that the HTTP server itself is answering, so a
-          # slow or failed bootstrap does not crash-loop the pod (a failed
-          # bootstrap keeps the sandbox NOT READY and inspectable instead).
+          # slow bootstrap does not crash-loop the pod. A bootstrap that fails
+          # every retry, or a dev server that dies later, makes the process
+          # exit non-zero instead, so the pod is replaced rather than lingering
+          # permanently unready.
           livenessProbe:
             httpGet:
               path: /api/v1/status
