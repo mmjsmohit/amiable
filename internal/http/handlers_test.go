@@ -172,7 +172,7 @@ func setupTest(t *testing.T) (*Handlers, *mockDBTX, string, http.Handler) {
 	_ = sandboxv1beta1.AddToScheme(scheme)
 	k8sClient := clientfake.NewClientBuilder().WithScheme(scheme).Build()
 
-	handlers := NewHandlers(store, cfg, k8sClient, nil)
+	handlers := NewHandlers(store, cfg, k8sClient, nil, nil)
 
 	token, err := auth.GenerateToken("user-123", "testuser", cfg.JWTSecret, 1*time.Hour)
 	if err != nil {

@@ -103,6 +103,24 @@ func (c *Client) DownloadWorkspace(ctx context.Context, projectID string, destDi
 	return nil
 }
 
+// DeleteWorkspace removes the workspace tarball (and any related objects)
+// from S3 for the given projectID. Returns nil if the object does not exist.
+func (c *Client) DeleteWorkspace(ctx context.Context, projectID string) error {
+	key := fmt.Sprintf("projects/%s/workspace.tar.gz", projectID)
+	_, err := c.s3Client.DeleteObject(ctx, &s3.DeleteObjectInput{
+		Bucket: &c.bucket,
+		Key:    &key,
+	})
+	if err != nil {
+		// Don't treat "not found" as an error — the object is already absent.
+		if strings.Contains(err.Error(), "NotFound") || strings.Contains(err.Error(), "NoSuchKey") || strings.Contains(err.Error(), "404") {
+			return nil
+		}
+		return fmt.Errorf("failed to delete workspace from S3: %w", err)
+	}
+	return nil
+}
+
 // WorkspaceExists checks if the workspace tarball exists in S3 for the given projectID
 func (c *Client) WorkspaceExists(ctx context.Context, projectID string) (bool, error) {
 	key := fmt.Sprintf("projects/%s/workspace.tar.gz", projectID)

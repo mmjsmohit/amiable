@@ -13,6 +13,7 @@ import (
 	"github.com/mmjsmohit/amiable/internal/database"
 	apihttp "github.com/mmjsmohit/amiable/internal/http"
 	"github.com/mmjsmohit/amiable/internal/middleware"
+	"github.com/mmjsmohit/amiable/internal/s3"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -70,8 +71,24 @@ func main() {
 		log.Fatalf("failed to initialize sandbox client SDK: %v", err)
 	}
 
+	// 4.5. Initialize S3 client for workspace lifecycle (optional)
+	var s3Client *s3.Client
+	if cfg.S3BucketName != "" {
+		s3Client, err = s3.NewClient(ctx, s3.Config{
+			Bucket:    cfg.S3BucketName,
+			Region:    cfg.S3RegionName,
+			Endpoint:  cfg.S3EndpointURL,
+			AccessKey: cfg.S3AccessKeyID,
+			SecretKey: cfg.S3SecretAccessKey,
+		})
+		if err != nil {
+			log.Printf("WARNING: failed to initialize S3 client, workspace cleanup on project deletion disabled: %v", err)
+			s3Client = nil
+		}
+	}
+
 	// 5. Initialize Handlers
-	handlers := apihttp.NewHandlers(store, cfg, k8sClient, sandboxClient)
+	handlers := apihttp.NewHandlers(store, cfg, k8sClient, sandboxClient, s3Client)
 
 	// 6. Start Heartbeat Monitor
 	go handlers.StartHeartbeatMonitor(ctx)

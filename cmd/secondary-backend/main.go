@@ -242,6 +242,11 @@ func main() {
 	}
 
 	// Backup workspace to S3
+	// NOTE: Conversation history (SQLite conversations.db) is preserved inside
+	// the workspace tarball, so the agent retains full context across
+	// suspend/resume cycles. Conversation data is NOT synced to Postgres yet.
+	// TODO(phase-9): Add POST /api/v1/projects/{id}/conversations/sync endpoint
+	// for production-grade conversation visibility from the Primary Backend.
 	if s3Client != nil {
 		slog.Info("Uploading workspace backup to S3/R2...", "projectId", projectID)
 		uploadCtx, uploadCancel := context.WithTimeout(context.Background(), 20*time.Second)

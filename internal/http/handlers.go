@@ -14,6 +14,8 @@ import (
 	"github.com/mmjsmohit/amiable/internal/config"
 	"github.com/mmjsmohit/amiable/internal/database"
 	sqlcgen "github.com/mmjsmohit/amiable/internal/database/sqlc"
+	"github.com/mmjsmohit/amiable/internal/s3"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
 	"sigs.k8s.io/agent-sandbox/clients/go/sandbox"
@@ -36,6 +38,7 @@ type Handlers struct {
 	config        *config.Config
 	k8sClient     client.Client
 	sandboxClient *sandbox.Client
+	s3Client      *s3.Client
 	sessions      map[string]*Session
 	sessionsMu    sync.RWMutex
 }
@@ -45,12 +48,14 @@ func NewHandlers(
 	cfg *config.Config,
 	k8sClient client.Client,
 	sandboxClient *sandbox.Client,
+	s3Client *s3.Client,
 ) *Handlers {
 	return &Handlers{
 		store:         store,
 		config:        cfg,
 		k8sClient:     k8sClient,
 		sandboxClient: sandboxClient,
+		s3Client:      s3Client,
 		sessions:      make(map[string]*Session),
 	}
 }
@@ -172,9 +177,18 @@ func (h *Handlers) CreateProject(w http.ResponseWriter, r *http.Request) {
 
 	// 2. Claim a sandbox from the warm pool and create session mapping if client exists
 	if h.sandboxClient != nil {
-		sb, err := h.sandboxClient.CreateSandbox(r.Context(), h.config.WarmpoolName, h.config.Namespace)
+		claimName, err := h.claimSandboxWithEnv(r.Context(), project.ID)
 		if err != nil {
-			slog.Error("failed to create sandbox", "error", err)
+			slog.Error("failed to claim sandbox with PROJECT_ID", "error", err)
+			http.Error(w, `{"error":"failed to provision sandbox"}`, http.StatusInternalServerError)
+			return
+		}
+
+		sb, err := h.sandboxClient.GetSandbox(r.Context(), claimName, h.config.Namespace)
+		if err != nil {
+			slog.Error("failed to get sandbox handle, cleaning up orphaned claim", "claim", claimName, "error", err)
+			// Best-effort cleanup: delete the orphaned claim so it doesn't leak.
+			_ = h.sandboxClient.DeleteSandbox(r.Context(), claimName, h.config.Namespace)
 			http.Error(w, `{"error":"failed to provision sandbox"}`, http.StatusInternalServerError)
 			return
 		}
@@ -259,9 +273,23 @@ func (h *Handlers) CreateSession(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewDecoder(r.Body).Decode(&req) // ignore error for backwards compatibility
 
 	ctx := r.Context()
-	sb, err := h.sandboxClient.CreateSandbox(ctx, h.config.WarmpoolName, h.config.Namespace)
+	projectID := req.ProjectID
+	if projectID == "" {
+		projectID = "default-project"
+	}
+
+	claimName, err := h.claimSandboxWithEnv(ctx, projectID)
 	if err != nil {
-		slog.Error("failed to create sandbox", "error", err)
+		slog.Error("failed to claim sandbox with PROJECT_ID", "error", err)
+		http.Error(w, fmt.Sprintf(`{"error":"failed to provision sandbox: %s"}`, err.Error()), http.StatusInternalServerError)
+		return
+	}
+
+	sb, err := h.sandboxClient.GetSandbox(ctx, claimName, h.config.Namespace)
+	if err != nil {
+		slog.Error("failed to get sandbox handle, cleaning up orphaned claim", "claim", claimName, "error", err)
+		// Best-effort cleanup: delete the orphaned claim so it doesn't leak.
+		_ = h.sandboxClient.DeleteSandbox(ctx, claimName, h.config.Namespace)
 		http.Error(w, fmt.Sprintf(`{"error":"failed to provision sandbox: %s"}`, err.Error()), http.StatusInternalServerError)
 		return
 	}
@@ -269,7 +297,7 @@ func (h *Handlers) CreateSession(w http.ResponseWriter, r *http.Request) {
 	sessionID := fmt.Sprintf("sess-%d", time.Now().UnixNano())
 	session := &Session{
 		ID:            sessionID,
-		ProjectID:     req.ProjectID,
+		ProjectID:     projectID,
 		SandboxID:     sb.SandboxName(),
 		ClaimName:     sb.ClaimName(),
 		Namespace:     h.config.Namespace,
@@ -387,6 +415,33 @@ func (h *Handlers) SetSandboxOperatingMode(
 	return nil
 }
 
+// claimSandboxWithEnv creates a SandboxClaim with the PROJECT_ID environment
+// variable injected so the Secondary Backend can scope S3 backups and
+// conversation history to the correct project.
+func (h *Handlers) claimSandboxWithEnv(ctx context.Context, projectID string) (string, error) {
+	claim := &extensionsv1beta1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			GenerateName: "sandbox-claim-",
+			Namespace:    h.config.Namespace,
+		},
+		Spec: extensionsv1beta1.SandboxClaimSpec{
+			WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{
+				Name: h.config.WarmpoolName,
+			},
+			Env: []extensionsv1beta1.EnvVar{
+				{Name: "PROJECT_ID", Value: projectID},
+			},
+		},
+	}
+
+	if err := h.k8sClient.Create(ctx, claim); err != nil {
+		return "", fmt.Errorf("failed to create SandboxClaim: %w", err)
+	}
+
+	slog.Info("SandboxClaim created with PROJECT_ID", "claim", claim.Name, "projectId", projectID)
+	return claim.Name, nil
+}
+
 // StartHeartbeatMonitor runs a background worker to monitor heartbeats and suspend idle sandboxes
 func (h *Handlers) StartHeartbeatMonitor(ctx context.Context) {
 	ticker := time.NewTicker(30 * time.Second)
@@ -487,6 +542,16 @@ func (h *Handlers) DeleteProject(w http.ResponseWriter, r *http.Request) {
 			} else {
 				slog.Warn("sandbox claim not found during project deletion cleanup", "claim", sessionToClean.ClaimName, "error", err)
 			}
+		}
+	}
+
+	// 2.5. Delete S3 workspace backup to prevent orphaned storage accumulation.
+	if h.s3Client != nil {
+		slog.Info("deleting S3 workspace backup for project", "project_id", projectID)
+		if err := h.s3Client.DeleteWorkspace(r.Context(), projectID); err != nil {
+			// Log but don't fail the request — the DB and sandbox cleanup
+			// are more critical than the S3 cleanup.
+			slog.Error("failed to delete S3 workspace backup during project deletion", "project_id", projectID, "error", err)
 		}
 	}
 
