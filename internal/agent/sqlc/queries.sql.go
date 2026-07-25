@@ -57,11 +57,12 @@ func (q *Queries) CreateConversationEntry(ctx context.Context, arg CreateConvers
 const listConversationHistory = `-- name: ListConversationHistory :many
 SELECT id, project_id, type, "from", contents, hidden, tool_call, created_at
 FROM conversation_history
+WHERE project_id = ?
 ORDER BY created_at ASC
 `
 
-func (q *Queries) ListConversationHistory(ctx context.Context) ([]ConversationHistory, error) {
-	rows, err := q.db.QueryContext(ctx, listConversationHistory)
+func (q *Queries) ListConversationHistory(ctx context.Context, projectID string) ([]ConversationHistory, error) {
+	rows, err := q.db.QueryContext(ctx, listConversationHistory, projectID)
 	if err != nil {
 		return nil, err
 	}

@@ -39,7 +39,7 @@ func RunAgent(
 	broadcastStatus(wsServer, "thinking", "Analyzing requirements...")
 
 	// 2. Fetch history from local SQLite database
-	history, err := queries.ListConversationHistory(ctx)
+	history, err := queries.ListConversationHistory(ctx, projectID)
 	if err != nil {
 		slog.Error("failed to load conversation history from SQLite", "error", err)
 	}
