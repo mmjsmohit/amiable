@@ -57,16 +57,40 @@ func Bootstrap(ctx context.Context, projectID string, workspaceDir string, s3Cli
 		}
 	}
 
-	// 3. Always run npm install to ensure node_modules are present.
-	// This is needed after S3 rehydration (node_modules is excluded from the tarball)
-	// and after fresh scaffolding (npm create vite does not install dependencies).
-	slog.Info("Running npm install...")
-	cmdInstall := exec.CommandContext(ctx, "npm", "install")
-	cmdInstall.Dir = workspaceDir
-	cmdInstall.Stdout = os.Stdout
-	cmdInstall.Stderr = os.Stderr
-	if err := cmdInstall.Run(); err != nil {
-		return nil, fmt.Errorf("failed to run npm install: %w", err)
+	// 3. Restore node_modules from S3 cache if the package-lock.json hash
+	// matches a previously uploaded tarball. If not, run npm install and
+	// cache the result for the next bootstrap.
+	lockHash := ""
+	restored := false
+	if s3Client != nil {
+		if h, err := s3.PackageLockHash(workspaceDir); err == nil {
+			lockHash = h
+			var restoreErr error
+			restored, restoreErr = s3Client.RestoreNodeModules(ctx, projectID, workspaceDir, lockHash)
+			if restoreErr != nil {
+				slog.Warn("failed to restore node_modules from cache, falling back to npm install", "error", restoreErr)
+			}
+		}
+	}
+
+	if restored {
+		slog.Info("Restored node_modules from S3 cache, skipping npm install", "projectId", projectID)
+	} else {
+		slog.Info("Running npm install...")
+		cmdInstall := exec.CommandContext(ctx, "npm", "install")
+		cmdInstall.Dir = workspaceDir
+		cmdInstall.Stdout = os.Stdout
+		cmdInstall.Stderr = os.Stderr
+		if err := cmdInstall.Run(); err != nil {
+			return nil, fmt.Errorf("failed to run npm install: %w", err)
+		}
+
+		// Cache node_modules for faster resume next time.
+		if s3Client != nil && lockHash != "" {
+			if err := s3Client.CacheNodeModules(ctx, projectID, workspaceDir, lockHash); err != nil {
+				slog.Warn("failed to cache node_modules", "error", err)
+			}
+		}
 	}
 
 	// 4. Patch vite.config.ts to allow nip.io hostnames.

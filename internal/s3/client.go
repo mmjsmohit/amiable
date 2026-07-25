@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"os"
@@ -119,6 +120,86 @@ func (c *Client) DeleteWorkspace(ctx context.Context, projectID string) error {
 		return fmt.Errorf("failed to delete workspace from S3: %w", err)
 	}
 	return nil
+}
+
+// PackageLockHash computes a SHA-256 hex digest of package-lock.json in the
+// given workspace directory. This is used as a cache key for pre-built
+// node_modules tarballs.
+func PackageLockHash(workspaceDir string) (string, error) {
+	path := filepath.Join(workspaceDir, "package-lock.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("failed to read package-lock.json: %w", err)
+	}
+	h := sha256.Sum256(data)
+	return fmt.Sprintf("%x", h), nil
+}
+
+// CacheNodeModules compresses node_modules and uploads it to S3 under a key
+// derived from the package-lock.json hash. On restore, if the hash matches,
+// the pre-built tarball is downloaded instead of running npm install.
+func (c *Client) CacheNodeModules(ctx context.Context, projectID, workspaceDir, lockHash string) error {
+	if lockHash == "" {
+		return fmt.Errorf("lockHash is required")
+	}
+
+	nodeModulesDir := filepath.Join(workspaceDir, "node_modules")
+	if _, err := os.Stat(nodeModulesDir); os.IsNotExist(err) {
+		return nil // nothing to cache
+	}
+
+	var buf bytes.Buffer
+	if err := TarGz(nodeModulesDir, &buf); err != nil {
+		return fmt.Errorf("failed to compress node_modules: %w", err)
+	}
+
+	key := fmt.Sprintf("projects/%s/node_modules/%s.tar.gz", projectID, lockHash)
+	_, err := c.s3Client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: &c.bucket,
+		Key:    &key,
+		Body:   bytes.NewReader(buf.Bytes()),
+	})
+	if err != nil {
+		return fmt.Errorf("failed to upload node_modules cache: %w", err)
+	}
+
+	return nil
+}
+
+// RestoreNodeModules downloads and extracts a cached node_modules tarball
+// from S3 for the given lockfile hash. Returns (true, nil) on success,
+// (false, nil) if the cache key doesn't exist, or (false, error) on failure.
+func (c *Client) RestoreNodeModules(ctx context.Context, projectID, workspaceDir, lockHash string) (bool, error) {
+	if lockHash == "" {
+		return false, nil
+	}
+
+	key := fmt.Sprintf("projects/%s/node_modules/%s.tar.gz", projectID, lockHash)
+	output, err := c.s3Client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: &c.bucket,
+		Key:    &key,
+	})
+	if err != nil {
+		if strings.Contains(err.Error(), "NotFound") || strings.Contains(err.Error(), "NoSuchKey") {
+			return false, nil
+		}
+		return false, fmt.Errorf("failed to download node_modules cache: %w", err)
+	}
+	defer output.Body.Close()
+
+	nodeModulesDir := filepath.Join(workspaceDir, "node_modules")
+	// Remove existing node_modules if present (from partial extract, etc.)
+	_ = os.RemoveAll(nodeModulesDir)
+
+	if err := os.MkdirAll(nodeModulesDir, 0755); err != nil {
+		return false, fmt.Errorf("failed to create node_modules dir: %w", err)
+	}
+
+	if err := UntarGz(nodeModulesDir, output.Body); err != nil {
+		return false, fmt.Errorf("failed to extract node_modules cache: %w", err)
+	}
+
+	return true, nil
 }
 
 // WorkspaceExists checks if the workspace tarball exists in S3 for the given projectID

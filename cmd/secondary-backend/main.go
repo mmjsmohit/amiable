@@ -221,9 +221,16 @@ func main() {
 		}
 	}()
 
+	// 9. Start periodic S3 safety sync (every 5 minutes) to protect against
+	// pod crashes / OOM kills / node evictions that bypass graceful teardown.
+	syncStop := startPeriodicSync(workspaceDir, projectID, s3Client)
+
 	// Block until a signal is received
 	sig := <-shutdownSig
 	slog.Info("Received shutdown signal", "signal", sig)
+
+	// Stop the periodic sync goroutine before final S3 upload.
+	syncStop()
 
 	// Graceful teardown (default 30 seconds timeout)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -259,4 +266,38 @@ func main() {
 	}
 
 	slog.Info("Secondary Backend exited cleanly.")
+}
+
+// startPeriodicSync launches a background goroutine that uploads the workspace
+// to S3 every 5 minutes as a safety net against crashes (OOM kills, node
+// evictions) that bypass graceful teardown. Returns a stop function.
+func startPeriodicSync(workspaceDir, projectID string, s3Client *s3.Client) func() {
+	if s3Client == nil {
+		return func() {}
+	}
+
+	ticker := time.NewTicker(5 * time.Minute)
+	done := make(chan struct{})
+
+	go func() {
+		for {
+			select {
+			case <-done:
+				ticker.Stop()
+				return
+			case <-ticker.C:
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				if err := s3Client.UploadWorkspace(ctx, projectID, workspaceDir); err != nil {
+					slog.Error("periodic S3 sync failed", "error", err)
+				} else {
+					slog.Debug("periodic S3 sync completed", "projectId", projectID)
+				}
+				cancel()
+			}
+		}
+	}()
+
+	return func() {
+		close(done)
+	}
 }
