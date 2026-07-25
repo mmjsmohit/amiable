@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"time"
 
 	"github.com/mmjsmohit/amiable/internal/ws"
@@ -34,13 +33,15 @@ func (r *Registry) registerDeleteFile() {
 				return "", err
 			}
 
-			targetPath, err := safeJoin(r.workspaceDir, parsed.Path)
+			// Confine deletes to the workspace, including through symlinks.
+			root, relPath, err := openWorkspaceRoot(r.workspaceDir, parsed.Path)
 			if err != nil {
 				return "", err
 			}
+			defer root.Close()
 
 			// Verify it's a file and exists
-			info, err := os.Stat(targetPath)
+			info, err := root.Stat(relPath)
 			if err != nil {
 				return "", fmt.Errorf("file not found: %w", err)
 			}
@@ -49,7 +50,7 @@ func (r *Registry) registerDeleteFile() {
 			}
 
 			// Delete
-			if err := os.Remove(targetPath); err != nil {
+			if err := root.Remove(relPath); err != nil {
 				return "", fmt.Errorf("failed to delete file: %w", err)
 			}
 

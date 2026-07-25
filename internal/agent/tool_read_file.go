@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 )
 
 type readFileArgs struct {
@@ -30,12 +29,14 @@ func (r *Registry) registerReadFile() {
 			if err := json.Unmarshal(args, &parsed); err != nil {
 				return "", err
 			}
-			// Safe join to prevent dir traversal
-			targetPath, err := safeJoin(r.workspaceDir, parsed.Path)
+			// Confine reads to the workspace, including through symlinks.
+			root, relPath, err := openWorkspaceRoot(r.workspaceDir, parsed.Path)
 			if err != nil {
 				return "", err
 			}
-			content, err := os.ReadFile(targetPath)
+			defer root.Close()
+
+			content, err := root.ReadFile(relPath)
 			if err != nil {
 				return "", fmt.Errorf("failed to read file %s: %w", parsed.Path, err)
 			}

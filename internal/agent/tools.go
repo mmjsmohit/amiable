@@ -4,29 +4,47 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/mmjsmohit/amiable/internal/ws"
 )
 
-// safeJoin joins relPath onto workspaceDir and verifies the resulting,
-// cleaned path stays within workspaceDir. filepath.Clean(filepath.Join(...))
-// alone does NOT prevent directory traversal: a relPath like "../secret.txt"
-// or "../../etc/passwd" cleans to a path outside workspaceDir, and an
-// absolute relPath (e.g. "/etc/passwd") is joined verbatim by
-// filepath.Join, both of which would let a malicious/compromised LLM tool
-// call read, write, or delete files outside the intended workspace. This
-// helper rejects any relPath that would escape workspaceDir.
-func safeJoin(workspaceDir, relPath string) (string, error) {
-	cleanedWorkspace := filepath.Clean(workspaceDir)
-	target := filepath.Clean(filepath.Join(cleanedWorkspace, relPath))
-
-	if target != cleanedWorkspace &&
-		!strings.HasPrefix(target, cleanedWorkspace+string(filepath.Separator)) {
-		return "", fmt.Errorf("path escapes workspace directory: %s", relPath)
+// openWorkspaceRoot opens workspaceDir as an os.Root and validates relPath
+// for use within it.
+//
+// A lexical filepath.Clean/HasPrefix check is NOT sufficient to contain file
+// access: it stops "../secret.txt" but not "link/secret.txt" where
+// workspace/link is a symlink pointing outside the workspace, because the
+// standard os functions follow intermediate symlinks. os.Root confines every
+// operation to the directory tree and refuses to traverse symlinks that escape
+// it, which also closes the TOCTOU window an EvalSymlinks pre-check would leave
+// open.
+//
+// Callers must use the returned *os.Root's methods (ReadFile, WriteFile, Stat,
+// Remove, MkdirAll) with the returned relative path — never os.ReadFile and
+// friends on a joined pathname. Close the Root when done.
+func openWorkspaceRoot(workspaceDir, relPath string) (*os.Root, string, error) {
+	if relPath == "" {
+		return nil, "", fmt.Errorf("path must not be empty")
 	}
-	return target, nil
+	if filepath.IsAbs(relPath) {
+		return nil, "", fmt.Errorf("path must be relative to the workspace: %s", relPath)
+	}
+
+	// Reject traversal lexically up front so the caller gets a clear error
+	// rather than an opaque os.Root failure. os.Root remains the real boundary.
+	cleaned := filepath.Clean(relPath)
+	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+		return nil, "", fmt.Errorf("path escapes workspace directory: %s", relPath)
+	}
+
+	root, err := os.OpenRoot(workspaceDir)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to open workspace: %w", err)
+	}
+	return root, cleaned, nil
 }
 
 type Tool struct {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"time"
 
@@ -41,28 +40,32 @@ func (r *Registry) registerWriteFile() {
 				return "", err
 			}
 
-			targetPath, err := safeJoin(r.workspaceDir, parsed.Path)
+			// Confine writes to the workspace, including through symlinks.
+			root, relPath, err := openWorkspaceRoot(r.workspaceDir, parsed.Path)
 			if err != nil {
 				return "", err
 			}
+			defer root.Close()
 
 			// Read old content if file exists
 			var oldContent string
 			operation := "create"
-			if info, err := os.Stat(targetPath); err == nil && !info.IsDir() {
-				if data, err := os.ReadFile(targetPath); err == nil {
+			if info, err := root.Stat(relPath); err == nil && !info.IsDir() {
+				if data, err := root.ReadFile(relPath); err == nil {
 					oldContent = string(data)
 					operation = "modify"
 				}
 			}
 
 			// Ensure directory exists
-			if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
-				return "", fmt.Errorf("failed to create directory: %w", err)
+			if dir := filepath.Dir(relPath); dir != "." {
+				if err := root.MkdirAll(dir, 0755); err != nil {
+					return "", fmt.Errorf("failed to create directory: %w", err)
+				}
 			}
 
 			// Write content
-			if err := os.WriteFile(targetPath, []byte(parsed.Content), 0644); err != nil {
+			if err := root.WriteFile(relPath, []byte(parsed.Content), 0644); err != nil {
 				return "", fmt.Errorf("failed to write file: %w", err)
 			}
 

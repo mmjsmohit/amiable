@@ -155,6 +155,104 @@ func TestToolDeleteFileRejectsDirectoryTraversal(t *testing.T) {
 	}
 }
 
+// newSymlinkEscapeWorkspace creates a workspace containing "link", a symlink
+// pointing at a sibling directory outside the workspace, and seeds that outside
+// directory with secret.txt. A purely lexical containment check accepts
+// "link/secret.txt" because it never resolves the symlink, so the standard os
+// functions would happily follow it out of the workspace.
+func newSymlinkEscapeWorkspace(t *testing.T) (workspaceDir, outsideDir string) {
+	t.Helper()
+
+	parent := t.TempDir()
+	workspaceDir = filepath.Join(parent, "workspace")
+	outsideDir = filepath.Join(parent, "outside")
+	for _, dir := range []string{workspaceDir, outsideDir} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatalf("failed to create %s: %v", dir, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(outsideDir, "secret.txt"), []byte("top secret"), 0644); err != nil {
+		t.Fatalf("failed to seed outside file: %v", err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(workspaceDir, "link")); err != nil {
+		t.Fatalf("failed to create escaping symlink: %v", err)
+	}
+	return workspaceDir, outsideDir
+}
+
+func TestToolReadFileRejectsSymlinkEscape(t *testing.T) {
+	workspaceDir, _ := newSymlinkEscapeWorkspace(t)
+	reg := NewRegistry(workspaceDir, nil)
+
+	content, err := execTool(t, reg, "read_file", map[string]string{"path": "link/secret.txt"})
+	if err == nil {
+		t.Fatalf("expected read_file to reject a symlink escaping the workspace, got content: %q", content)
+	}
+	if content == "top secret" {
+		t.Fatal("SECURITY BUG: read_file followed a symlink out of the workspace directory")
+	}
+}
+
+func TestToolWriteFileRejectsSymlinkEscape(t *testing.T) {
+	workspaceDir, outsideDir := newSymlinkEscapeWorkspace(t)
+	reg := NewRegistry(workspaceDir, nil)
+
+	if _, err := execTool(t, reg, "write_file", map[string]string{
+		"path":    "link/planted.txt",
+		"content": "malicious content",
+	}); err == nil {
+		t.Fatal("expected write_file to reject a symlink escaping the workspace")
+	}
+	if _, err := os.Stat(filepath.Join(outsideDir, "planted.txt")); !os.IsNotExist(err) {
+		t.Fatal("SECURITY BUG: write_file wrote through a symlink out of the workspace directory")
+	}
+}
+
+func TestToolUpdateFileRejectsSymlinkEscape(t *testing.T) {
+	workspaceDir, outsideDir := newSymlinkEscapeWorkspace(t)
+	reg := NewRegistry(workspaceDir, nil)
+
+	if _, err := execTool(t, reg, "update_file", map[string]string{
+		"path":    "link/secret.txt",
+		"search":  "top secret",
+		"replace": "overwritten",
+	}); err == nil {
+		t.Fatal("expected update_file to reject a symlink escaping the workspace")
+	}
+	data, err := os.ReadFile(filepath.Join(outsideDir, "secret.txt"))
+	if err != nil {
+		t.Fatalf("failed to read outside file: %v", err)
+	}
+	if string(data) != "top secret" {
+		t.Fatal("SECURITY BUG: update_file modified a file outside the workspace directory")
+	}
+}
+
+func TestToolDeleteFileRejectsSymlinkEscape(t *testing.T) {
+	workspaceDir, outsideDir := newSymlinkEscapeWorkspace(t)
+	reg := NewRegistry(workspaceDir, nil)
+
+	if _, err := execTool(t, reg, "delete_file", map[string]string{"path": "link/secret.txt"}); err == nil {
+		t.Fatal("expected delete_file to reject a symlink escaping the workspace")
+	}
+	if _, err := os.Stat(filepath.Join(outsideDir, "secret.txt")); os.IsNotExist(err) {
+		t.Fatal("SECURITY BUG: delete_file deleted a file outside the workspace directory")
+	}
+}
+
+func TestToolRejectsAbsolutePath(t *testing.T) {
+	parent := t.TempDir()
+	workspaceDir := filepath.Join(parent, "workspace")
+	if err := os.MkdirAll(workspaceDir, 0755); err != nil {
+		t.Fatalf("failed to create workspace dir: %v", err)
+	}
+	reg := NewRegistry(workspaceDir, nil)
+
+	if _, err := execTool(t, reg, "read_file", map[string]string{"path": "/etc/passwd"}); err == nil {
+		t.Fatal("expected read_file to reject an absolute path")
+	}
+}
+
 func TestToolWriteFileCreates(t *testing.T) {
 	dir := t.TempDir()
 	h := newWSTestHarness(t)

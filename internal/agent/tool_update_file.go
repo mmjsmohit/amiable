@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"strings"
 	"time"
 
@@ -46,13 +45,15 @@ func (r *Registry) registerUpdateFile() {
 				return "", err
 			}
 
-			targetPath, err := safeJoin(r.workspaceDir, parsed.Path)
+			// Confine access to the workspace, including through symlinks.
+			root, relPath, err := openWorkspaceRoot(r.workspaceDir, parsed.Path)
 			if err != nil {
 				return "", err
 			}
+			defer root.Close()
 
 			// Read file content
-			data, err := os.ReadFile(targetPath)
+			data, err := root.ReadFile(relPath)
 			if err != nil {
 				return "", fmt.Errorf("failed to read file for update: %w", err)
 			}
@@ -71,7 +72,7 @@ func (r *Registry) registerUpdateFile() {
 			newContent := strings.Replace(oldContent, parsed.Search, parsed.Replace, 1)
 
 			// Write updated content
-			if err := os.WriteFile(targetPath, []byte(newContent), 0644); err != nil {
+			if err := root.WriteFile(relPath, []byte(newContent), 0644); err != nil {
 				return "", fmt.Errorf("failed to write updated file: %w", err)
 			}
 
