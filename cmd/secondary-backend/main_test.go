@@ -236,3 +236,67 @@ func TestRetryBootstrapStopsOnTerminalError(t *testing.T) {
 		t.Errorf("error = %v, want it to be reported as unrecoverable", err)
 	}
 }
+
+// TestPeriodicSyncSkipsUntilBootstrapped covers the data-loss guard on the
+// periodic safety sync. DownloadWorkspace extracts straight into the live
+// workspace directory, so a restore that fails midway leaves a partial tree;
+// uploading that would overwrite the last valid remote copy of the user's
+// project. The sync must therefore stay silent until bootstrap has latched, and
+// resume once it has.
+func TestPeriodicSyncSkipsUntilBootstrapped(t *testing.T) {
+	original := periodicSyncInterval
+	periodicSyncInterval = time.Millisecond
+	t.Cleanup(func() { periodicSyncInterval = original })
+
+	var bootstrapped, uploads atomic.Bool
+	synced := make(chan struct{}, 1)
+	stop := runPeriodicSync(bootstrapped.Load, func() {
+		uploads.Store(true)
+		select {
+		case synced <- struct{}{}:
+		default:
+		}
+	})
+	t.Cleanup(stop)
+
+	// Give the ticker many chances to fire while bootstrap is incomplete.
+	time.Sleep(50 * time.Millisecond)
+	if uploads.Load() {
+		t.Fatal("periodic sync uploaded a workspace before bootstrap completed")
+	}
+
+	bootstrapped.Store(true)
+	select {
+	case <-synced:
+	case <-time.After(5 * time.Second):
+		t.Fatal("periodic sync never uploaded after bootstrap completed")
+	}
+}
+
+// TestPeriodicSyncStopWaitsForInflightSync pins the teardown contract: stop must
+// return only after the goroutine has finished, so the shutdown upload cannot
+// race a periodic one against the same S3 key.
+func TestPeriodicSyncStopWaitsForInflightSync(t *testing.T) {
+	original := periodicSyncInterval
+	periodicSyncInterval = time.Millisecond
+	t.Cleanup(func() { periodicSyncInterval = original })
+
+	var running, overlapped atomic.Bool
+	stop := runPeriodicSync(func() bool { return true }, func() {
+		if running.Swap(true) {
+			overlapped.Store(true)
+		}
+		time.Sleep(10 * time.Millisecond)
+		running.Store(false)
+	})
+
+	time.Sleep(30 * time.Millisecond)
+	stop()
+
+	if running.Load() {
+		t.Error("stop returned while a sync was still in flight")
+	}
+	if overlapped.Load() {
+		t.Error("two syncs ran concurrently against the same S3 key")
+	}
+}

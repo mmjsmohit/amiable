@@ -133,7 +133,12 @@ func Bootstrap(ctx context.Context, projectID string, workspaceDir string, s3Cli
 
 	// 5. Start Vite dev server in the background and wait for it to serve.
 	slog.Info("Starting Vite dev server...")
-	cmdVite := exec.Command("npm", "run", "dev", "--", "--host", viteHost, "--port", vitePort)
+	// --strictPort makes Vite fail instead of silently moving to the next free
+	// port. Without it, a port-3000 squatter would leave Vite alive on 3001
+	// while the readiness probe succeeded against the unrelated process, so the
+	// sandbox would report ready while serving somebody else's content.
+	cmdVite := exec.Command("npm", "run", "dev", "--",
+		"--host", viteHost, "--port", vitePort, "--strictPort")
 	cmdVite.Dir = workspaceDir
 	cmdVite.Stdout = os.Stdout
 	cmdVite.Stderr = os.Stderr

@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -31,12 +32,12 @@ func TestTarGzRoundTrip(t *testing.T) {
 	writeFile(t, filepath.Join(srcDir, "sub", "nested", "c.txt"), "hello c")
 
 	var buf bytes.Buffer
-	if err := TarGz(srcDir, &buf); err != nil {
+	if err := TarGz(context.Background(), srcDir, &buf); err != nil {
 		t.Fatalf("TarGz returned error: %v", err)
 	}
 
 	destDir := t.TempDir()
-	if err := UntarGz(destDir, &buf); err != nil {
+	if err := UntarGz(context.Background(), destDir, &buf); err != nil {
 		t.Fatalf("UntarGz returned error: %v", err)
 	}
 
@@ -61,12 +62,12 @@ func TestTarGzExcludesNodeModulesAndGit(t *testing.T) {
 	writeFile(t, filepath.Join(srcDir, ".git", "HEAD"), "ref: refs/heads/main")
 
 	var buf bytes.Buffer
-	if err := TarGz(srcDir, &buf); err != nil {
+	if err := TarGz(context.Background(), srcDir, &buf); err != nil {
 		t.Fatalf("TarGz returned error: %v", err)
 	}
 
 	destDir := t.TempDir()
-	if err := UntarGz(destDir, &buf); err != nil {
+	if err := UntarGz(context.Background(), destDir, &buf); err != nil {
 		t.Fatalf("UntarGz returned error: %v", err)
 	}
 
@@ -121,7 +122,7 @@ func TestUntarGzZipSlip(t *testing.T) {
 	})
 
 	destDir := t.TempDir()
-	if err := UntarGz(destDir, buf); err != nil {
+	if err := UntarGz(context.Background(), destDir, buf); err != nil {
 		t.Fatalf("UntarGz returned error: %v", err)
 	}
 
@@ -218,7 +219,7 @@ func TestDownloadWorkspace(t *testing.T) {
 	srcDir := t.TempDir()
 	writeFile(t, filepath.Join(srcDir, "app.js"), "console.log('hi')")
 	var buf bytes.Buffer
-	if err := TarGz(srcDir, &buf); err != nil {
+	if err := TarGz(context.Background(), srcDir, &buf); err != nil {
 		t.Fatalf("TarGz returned error: %v", err)
 	}
 	fake.PutObject("projects/proj-abc/workspace.tar.gz", buf.Bytes())
@@ -327,7 +328,7 @@ func TestCacheNodeModules(t *testing.T) {
 	// Verify the tarball actually contains node_modules content (unlike
 	// TarGz, tarGzAll must NOT exclude node_modules).
 	destDir := t.TempDir()
-	if err := UntarGz(destDir, bytes.NewReader(obj)); err != nil {
+	if err := UntarGz(context.Background(), destDir, bytes.NewReader(obj)); err != nil {
 		t.Fatalf("failed to extract uploaded cache tarball: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(destDir, "left-pad", "index.js")); err != nil {
@@ -376,7 +377,7 @@ func TestRestoreNodeModulesCacheHit(t *testing.T) {
 	cacheSrc := t.TempDir()
 	writeFile(t, filepath.Join(cacheSrc, "react", "index.js"), "module.exports = React")
 	var buf bytes.Buffer
-	if err := tarGzAll(cacheSrc, &buf); err != nil {
+	if err := tarGzAll(context.Background(), cacheSrc, &buf); err != nil {
 		t.Fatalf("tarGzAll returned error: %v", err)
 	}
 	fake.PutObject("projects/proj-restore/node_modules/hash-xyz.tar.gz", buf.Bytes())
@@ -439,7 +440,7 @@ func TestRestoreNodeModulesOverwritesExisting(t *testing.T) {
 	cacheSrc := t.TempDir()
 	writeFile(t, filepath.Join(cacheSrc, "new-pkg", "index.js"), "new")
 	var buf bytes.Buffer
-	if err := tarGzAll(cacheSrc, &buf); err != nil {
+	if err := tarGzAll(context.Background(), cacheSrc, &buf); err != nil {
 		t.Fatalf("tarGzAll returned error: %v", err)
 	}
 	fake.PutObject("projects/proj-overwrite/node_modules/hash-new.tar.gz", buf.Bytes())
@@ -492,5 +493,43 @@ func TestWorkspaceExistsTrueAndFalse(t *testing.T) {
 	}
 	if !exists {
 		t.Error("expected exists=true for a project with an uploaded workspace")
+	}
+}
+
+// TestTarGzHonoursContextCancellation covers the cooperative-cancellation
+// requirement: compressing a large node_modules tree runs under the bootstrap
+// attempt deadline, so a walk that ignored ctx could outlive it and leave the
+// sandbox alive but permanently unready.
+func TestTarGzHonoursContextCancellation(t *testing.T) {
+	srcDir := t.TempDir()
+	for i := 0; i < 50; i++ {
+		writeFile(t, filepath.Join(srcDir, fmt.Sprintf("file-%d.js", i)), "contents")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	var buf bytes.Buffer
+	if err := TarGz(ctx, srcDir, &buf); !errors.Is(err, context.Canceled) {
+		t.Fatalf("TarGz error = %v, want context.Canceled", err)
+	}
+}
+
+// TestUntarGzHonoursContextCancellation is the extraction-side counterpart.
+func TestUntarGzHonoursContextCancellation(t *testing.T) {
+	srcDir := t.TempDir()
+	for i := 0; i < 50; i++ {
+		writeFile(t, filepath.Join(srcDir, fmt.Sprintf("file-%d.js", i)), "contents")
+	}
+	var buf bytes.Buffer
+	if err := TarGz(context.Background(), srcDir, &buf); err != nil {
+		t.Fatalf("TarGz returned error: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if err := UntarGz(ctx, t.TempDir(), &buf); !errors.Is(err, context.Canceled) {
+		t.Fatalf("UntarGz error = %v, want context.Canceled", err)
 	}
 }

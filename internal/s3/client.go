@@ -69,7 +69,7 @@ func NewClient(ctx context.Context, cfg Config) (*Client, error) {
 // UploadWorkspace compresses srcDir and uploads it to s3://<bucket>/projects/<projectID>/workspace.tar.gz
 func (c *Client) UploadWorkspace(ctx context.Context, projectID string, srcDir string) error {
 	var buf bytes.Buffer
-	if err := TarGz(srcDir, &buf); err != nil {
+	if err := TarGz(ctx, srcDir, &buf); err != nil {
 		return fmt.Errorf("failed to compress workspace: %w", err)
 	}
 
@@ -102,7 +102,7 @@ func (c *Client) DownloadWorkspace(ctx context.Context, projectID string, destDi
 		return fmt.Errorf("failed to create destination directory: %w", err)
 	}
 
-	if err := UntarGz(destDir, output.Body); err != nil {
+	if err := UntarGz(ctx, destDir, output.Body); err != nil {
 		return fmt.Errorf("failed to extract workspace tarball: %w", err)
 	}
 
@@ -231,7 +231,7 @@ func (c *Client) CacheNodeModules(ctx context.Context, projectID, workspaceDir, 
 	// tarGzAll keeps nested node_modules directories, which npm retains when
 	// version conflicts prevent hoisting. TarGz would strip them.
 	var buf bytes.Buffer
-	if err := tarGzAll(nodeModulesDir, &buf); err != nil {
+	if err := tarGzAll(ctx, nodeModulesDir, &buf); err != nil {
 		return fmt.Errorf("failed to compress node_modules: %w", err)
 	}
 
@@ -276,7 +276,7 @@ func (c *Client) RestoreNodeModules(ctx context.Context, projectID, workspaceDir
 		return false, fmt.Errorf("failed to create node_modules dir: %w", err)
 	}
 
-	if err := UntarGz(nodeModulesDir, output.Body); err != nil {
+	if err := UntarGz(ctx, nodeModulesDir, output.Body); err != nil {
 		return false, fmt.Errorf("failed to extract node_modules cache: %w", err)
 	}
 
@@ -300,20 +300,24 @@ func (c *Client) WorkspaceExists(ctx context.Context, projectID string) (bool, e
 }
 
 // TarGz compresses srcDir into writer, excluding node_modules and .git.
-func TarGz(srcDir string, writer io.Writer) error {
-	return tarGz(srcDir, writer, "node_modules", ".git")
+func TarGz(ctx context.Context, srcDir string, writer io.Writer) error {
+	return tarGz(ctx, srcDir, writer, "node_modules", ".git")
 }
 
 // tarGzAll compresses srcDir into writer, excluding only .git. Used by
 // CacheNodeModules so nested node_modules (kept by npm when version
 // conflicts prevent hoisting) are included in the cache.
-func tarGzAll(srcDir string, writer io.Writer) error {
-	return tarGz(srcDir, writer, ".git")
+func tarGzAll(ctx context.Context, srcDir string, writer io.Writer) error {
+	return tarGz(ctx, srcDir, writer, ".git")
 }
 
 // tarGz walks srcDir and writes a gzipped tar archive to writer, skipping
 // any path containing one of excludeDirs as a path component.
-func tarGz(srcDir string, writer io.Writer, excludeDirs ...string) error {
+//
+// The walk checks ctx on every entry. Compressing a large node_modules tree is
+// slow enough that an un-cancellable walk could outlive the caller's deadline,
+// which would defeat the bootstrap attempt timeout it is called under.
+func tarGz(ctx context.Context, srcDir string, writer io.Writer, excludeDirs ...string) error {
 	gw := gzip.NewWriter(writer)
 	defer gw.Close()
 	tw := tar.NewWriter(gw)
@@ -329,6 +333,9 @@ func tarGz(srcDir string, writer io.Writer, excludeDirs ...string) error {
 
 	return filepath.Walk(srcDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 
@@ -375,7 +382,10 @@ func tarGz(srcDir string, writer io.Writer, excludeDirs ...string) error {
 }
 
 // UntarGz extracts reader into destDir
-func UntarGz(destDir string, reader io.Reader) error {
+// UntarGz extracts a gzipped tar archive from reader into destDir. The loop
+// checks ctx on every entry so a large archive cannot outlive its caller's
+// deadline.
+func UntarGz(ctx context.Context, destDir string, reader io.Reader) error {
 	gr, err := gzip.NewReader(reader)
 	if err != nil {
 		return err
@@ -385,6 +395,10 @@ func UntarGz(destDir string, reader io.Reader) error {
 	tr := tar.NewReader(gr)
 
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
 		header, err := tr.Next()
 		if err == io.EOF {
 			break

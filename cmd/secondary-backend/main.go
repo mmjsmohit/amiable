@@ -55,6 +55,16 @@ func main() {
 	// bootstrap goroutine below.
 	var ready atomic.Bool
 
+	// bootstrapped latches true the moment the workspace has been successfully
+	// rehydrated or scaffolded, and is never cleared. Every S3 upload is gated
+	// on it: DownloadWorkspace extracts straight into the live workspace
+	// directory, so a restore that fails midway leaves a partial tree behind,
+	// and uploading that would overwrite the last good remote copy with it.
+	// This is deliberately separate from `ready`, which drops back to false if
+	// the dev server later dies -- by then the workspace holds real user work
+	// that must still be backed up.
+	var bootstrapped atomic.Bool
+
 	// resources is written once by the bootstrap goroutine and read by request
 	// handlers and the teardown path, so it must be accessed atomically. A nil
 	// value means bootstrap has not completed.
@@ -127,8 +137,24 @@ func main() {
 	bootFailed := make(chan struct{})
 
 	bootDone := make(chan struct{})
+
+	// Hard deadline for the whole bootstrap phase; see bootstrapWatchdog.
+	watchdog := time.AfterFunc(bootstrapWatchdog, func() {
+		if bootstrapped.Load() {
+			return // bootstrap finished, nothing to police
+		}
+		slog.Error("Bootstrap exceeded its hard deadline and is presumed stuck; exiting so Kubernetes replaces the pod",
+			"deadline", bootstrapWatchdog)
+		// Exit directly rather than via bootFailed: the point of the watchdog
+		// is that bootstrap is wedged in uninterruptible work, so the orderly
+		// teardown path may never make progress either. Nothing is uploaded,
+		// which is correct -- the workspace was never fully restored.
+		os.Exit(1)
+	})
+
 	go func() {
 		defer close(bootDone)
+		defer watchdog.Stop()
 
 		res, err := retryBootstrap(bootCtx, func(attemptCtx context.Context) (*bootstrapResult, error) {
 			return bootstrapWorkspace(attemptCtx, projectID, workspaceDir, s3Client)
@@ -144,6 +170,7 @@ func main() {
 		}
 
 		resources.Store(res)
+		bootstrapped.Store(true)
 		ready.Store(true)
 		slog.Info("Bootstrap complete, sandbox is ready to serve traffic", "projectId", projectID)
 
@@ -293,11 +320,11 @@ func main() {
 
 	// 8. Start periodic S3 safety sync (every 5 minutes) to protect against
 	// pod crashes / OOM kills / node evictions that bypass graceful teardown.
-	syncStop := startPeriodicSync(workspaceDir, projectID, s3Client)
+	syncStop := startPeriodicSync(workspaceDir, projectID, s3Client, bootstrapped.Load)
 
 	// Block until a signal is received, or the sandbox declares itself
-	// unserviceable. Either way the teardown below still runs, so a partially
-	// populated workspace is backed up before the pod is replaced.
+	// unserviceable. Teardown runs either way, but the final upload is gated on
+	// bootstrap having succeeded (see `bootstrapped`).
 	exitNonZero := false
 	select {
 	case sig := <-shutdownSig:
@@ -341,7 +368,15 @@ func main() {
 	// suspend/resume cycles. Conversation data is NOT synced to Postgres yet.
 	// TODO(phase-9): Add POST /api/v1/projects/{id}/conversations/sync endpoint
 	// for production-grade conversation visibility from the Primary Backend.
-	if s3Client != nil {
+	switch {
+	case s3Client == nil:
+	case !bootstrapped.Load():
+		// The workspace was never fully restored, so it may be a partial
+		// extraction. Uploading it would replace the last valid remote copy
+		// with a broken one and lose the user's project.
+		slog.Error("Skipping workspace backup: bootstrap never completed, so the local workspace is not trustworthy",
+			"projectId", projectID)
+	default:
 		slog.Info("Uploading workspace backup to S3/R2...", "projectId", projectID)
 		syncWorkspace(s3Client, projectID, workspaceDir)
 	}
@@ -366,6 +401,16 @@ func firstEnv(keys ...string) string {
 	}
 	return ""
 }
+
+// bootstrapWatchdog is the hard ceiling on the whole bootstrap phase. The
+// per-attempt context deadline is cooperative -- it only stops work that
+// observes the context -- so a filesystem operation that blocks (a stuck mount,
+// an enormous node_modules tree) could otherwise sit past every deadline with
+// liveness still answering 200 and readiness stuck at 503, which is exactly the
+// permanently-unready state bounded retries exist to prevent. The watchdog is
+// set above the cooperative worst case (570s) so it only fires when that bound
+// has genuinely been breached.
+const bootstrapWatchdog = 12 * time.Minute
 
 // Worst-case bootstrap is bootstrapAttempts * bootstrapAttemptTimeout plus the
 // accumulated backoff: 3*180s + 10s + 20s = 570s. The readiness probe in
@@ -496,10 +541,11 @@ func writeReadiness(w http.ResponseWriter, ready bool) {
 	w.Write([]byte("OK"))
 }
 
-const (
-	periodicSyncInterval = 5 * time.Minute
-	s3UploadTimeout      = 20 * time.Second
-)
+const s3UploadTimeout = 20 * time.Second
+
+// periodicSyncInterval is how often the workspace is opportunistically backed
+// up. A variable so tests can shorten it.
+var periodicSyncInterval = 5 * time.Minute
 
 // syncWorkspace uploads the workspace to S3 with a bounded timeout, logging
 // the outcome. Shared by the periodic sync and the shutdown path.
@@ -519,11 +565,26 @@ func syncWorkspace(s3Client *s3.Client, projectID, workspaceDir string) {
 // evictions) that bypass graceful teardown. The returned stop function blocks
 // until any in-flight upload completes, preventing a race with the shutdown
 // upload.
-func startPeriodicSync(workspaceDir, projectID string, s3Client *s3.Client) func() {
+// startPeriodicSync uploads the workspace on a timer to protect against pod
+// crashes that bypass graceful teardown. bootstrapped reports whether the
+// workspace is a complete, trustworthy tree; the sync skips its upload while it
+// is not, since the timer can otherwise fire during a slow or failing bootstrap
+// and publish a half-extracted workspace.
+func startPeriodicSync(workspaceDir, projectID string, s3Client *s3.Client, bootstrapped func() bool) func() {
 	if s3Client == nil {
 		return func() {}
 	}
+	return runPeriodicSync(bootstrapped, func() {
+		syncWorkspace(s3Client, projectID, workspaceDir)
+	})
+}
 
+// runPeriodicSync ticks until stopped, invoking sync only while bootstrapped
+// reports true. Split out from startPeriodicSync so the gating can be tested
+// without a live S3 client. The returned stop function waits for an in-flight
+// sync to finish, so the shutdown upload cannot race a periodic one against the
+// same S3 key.
+func runPeriodicSync(bootstrapped func() bool, sync func()) func() {
 	done := make(chan struct{})
 	stopped := make(chan struct{})
 
@@ -537,7 +598,11 @@ func startPeriodicSync(workspaceDir, projectID string, s3Client *s3.Client) func
 			case <-done:
 				return
 			case <-ticker.C:
-				syncWorkspace(s3Client, projectID, workspaceDir)
+				if !bootstrapped() {
+					slog.Info("Skipping periodic S3 sync: workspace bootstrap has not completed")
+					continue
+				}
+				sync()
 			}
 		}
 	}()
