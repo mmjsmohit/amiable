@@ -31,6 +31,16 @@ func main() {
 		log.Fatal("LLM_API_KEY environment variable is required")
 	}
 
+	// Build the provider ONCE at startup and share it across requests. It is
+	// stateless and safe for concurrent use; constructing it per request threw
+	// away any connection reuse and turned a config error into a 500 on every
+	// call instead of a startup failure. Per-request model overrides still
+	// work: ChatRequest.Model takes precedence inside the provider.
+	provider, err := llm.NewProvider(providerName, apiKey, defaultModel, "", "")
+	if err != nil {
+		log.Fatalf("failed to create LLM provider: %v", err)
+	}
+
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
@@ -49,14 +59,6 @@ func main() {
 			req.Model = defaultModel
 		}
 
-		// Create LLM provider
-		provider, err := llm.NewProvider(providerName, apiKey, req.Model, "", "")
-		if err != nil {
-			log.Printf("Failed to create provider: %v", err)
-			http.Error(w, fmt.Sprintf(`{"error":"failed to initialize provider: %s"}`, err.Error()), http.StatusInternalServerError)
-			return
-		}
-
 		resp, err := provider.ChatCompletion(r.Context(), req)
 		if err != nil {
 			log.Printf("LLM provider error: %v", err)
@@ -68,9 +70,18 @@ func main() {
 		json.NewEncoder(w).Encode(resp)
 	})
 
+	// GET /healthz -> liveness: the process is up and serving.
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte("OK"))
+	})
+
+	// GET /readyz -> readiness. The proxy is ready as soon as it is listening:
+	// the provider is built at startup (a failure there exits the process), so
+	// there is no post-start initialization to wait on.
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("READY"))
 	})
 
 	server := &http.Server{

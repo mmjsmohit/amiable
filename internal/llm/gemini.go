@@ -115,7 +115,15 @@ func (p *GeminiProvider) ChatCompletion(ctx context.Context, req ChatRequest) (*
 		return nil, fmt.Errorf("failed to marshal Gemini request: %w", err)
 	}
 
-	url := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s", p.model, p.apiKey)
+	// req.Model overrides the provider's configured model for this call only,
+	// so a single long-lived provider can still serve per-request model
+	// selection (used by cmd/llm-proxy).
+	model := p.model
+	if req.Model != "" {
+		model = req.Model
+	}
+
+	url := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s", model, p.apiKey)
 	httpReq, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(reqBody))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create http request: %w", err)
