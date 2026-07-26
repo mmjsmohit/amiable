@@ -5,6 +5,9 @@ namespace=${SANDBOX_NAMESPACE:-default}; pool=${WARM_POOL_NAME:-react-agent-warm
 expected=${EXPECTED_WARM_REPLICAS:-2}; timeout=${ROTATION_TIMEOUT_SECONDS:-900}; pause=${ROTATION_SLEEP_SECONDS:-5}
 expected_image=${REACT_AGENT_RUNNER_REF:?}; expected_child=${REACT_AGENT_RUNNER_CHILD_DIGEST:?}
 [[ "$expected_image" =~ @sha256:[0-9a-f]{64}$ && "$expected_child" =~ ^sha256:[0-9a-f]{64}$ ]] || die "invalid expected runner digests"
+# containerd reports the pulled parent index digest, other runtimes the resolved amd64 child; both are verified, so accept either exact digest in bare or repo-qualified form.
+expected_parent=${expected_image##*@}
+digest_matches() { local id=${1##*@}; [[ "$id" == "$expected_parent" || "$id" == "$expected_child" ]]; }
 pool_uid=$(kubectl get sandboxwarmpool "$pool" -n "$namespace" -o json | jq -r '.metadata.uid')
 [[ -n "$pool_uid" && "$pool_uid" != null ]] || die "warm pool UID unavailable"
 is_pool_unclaimed() { jq -e --arg u "$pool_uid" --arg p "$pool" 'any(.metadata.ownerReferences[]?;.uid==$u and .kind=="SandboxWarmPool" and .name==$p) and all(.metadata.ownerReferences[]?;.kind!="SandboxClaim") and ([((.metadata.annotations//{})+(.metadata.labels//{}))|to_entries[]|select((.key|ascii_downcase|contains("claim")) and (.value|tostring|length>0))]|length==0)' >/dev/null; }
@@ -15,7 +18,7 @@ classify() {
   image=$(jq -r '.spec.containers[]|select(.name=="react-agent")|.image' <<<"$pod")
   id=$(jq -r '.status.containerStatuses[]?|select(.name=="react-agent")|.imageID' <<<"$pod")
   if [[ "$image" != "$expected_image" ]]; then echo stale
-  elif [[ "$id" == *"$expected_child" ]] && jq -e 'any(.status.conditions[]?;.type=="Ready" and .status=="True")' <<<"$pod" >/dev/null && jq -e '[.spec.containers[]|select(.name=="react-agent")|.env[]?.valueFrom.secretKeyRef.name]|index("amiable-secrets")!=null' <<<"$pod" >/dev/null; then echo current
+  elif digest_matches "$id" && jq -e 'any(.status.conditions[]?;.type=="Ready" and .status=="True")' <<<"$pod" >/dev/null && jq -e '[.spec.containers[]|select(.name=="react-agent")|.env[]?.valueFrom.secretKeyRef.name]|index("amiable-secrets")!=null' <<<"$pod" >/dev/null; then echo current
   else echo provisioning
   fi
 }
