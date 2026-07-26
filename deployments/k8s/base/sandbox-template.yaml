@@ -17,6 +17,11 @@ spec:
     - metadata:
         name: workspace
       spec:
+        # Use the non-Retain variant so that orphaned Linode Block Storage
+        # volumes are automatically deleted when a sandbox PVC is removed.
+        # Without this the Retain default silently accumulates volumes that
+        # exhaust the Linode account's active-services quota.
+        storageClassName: linode-block-storage
         accessModes:
           - ReadWriteOnce
         resources:
