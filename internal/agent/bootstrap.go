@@ -66,7 +66,11 @@ func Bootstrap(ctx context.Context, projectID string, workspaceDir string, s3Cli
 		var err error
 		exists, err = s3Client.WorkspaceExists(ctx, projectID)
 		if err != nil {
-			slog.Error("failed to check S3 workspace existence, defaulting to fresh scaffold", "error", err)
+			// A lookup error is not proof that the project has no remote workspace.
+			// Falling through to a fresh scaffold can erase the PVC and eventually
+			// sync a blank template over a valid S3 workspace. Fail closed and let
+			// the caller's bounded bootstrap retry handle transient S3 failures.
+			return nil, fmt.Errorf("failed to check S3 workspace existence: %w", err)
 		}
 	}
 
@@ -80,10 +84,11 @@ func Bootstrap(ctx context.Context, projectID string, workspaceDir string, s3Cli
 		slog.Info("No existing workspace found in S3, bootstrapping fresh React+TypeScript project", "projectId", projectID)
 		// Check if the workspace is already scaffolded (e.g. non-empty and has package.json)
 		if _, err := os.Stat(filepath.Join(workspaceDir, "package.json")); os.IsNotExist(err) {
-			slog.Info("Running npm create vite...")
-			if err := npmCmd(ctx, workspaceDir, "create", "vite@latest", ".", "--", "--template", "react-ts").Run(); err != nil {
-				return nil, fmt.Errorf("failed to run npm create vite: %w", err)
+			if err := scaffoldFreshWorkspace(ctx, workspaceDir); err != nil {
+				return nil, err
 			}
+		} else if err != nil {
+			return nil, fmt.Errorf("failed to inspect workspace package.json: %w", err)
 		} else {
 			slog.Info("Workspace already has package.json, skipping scaffolding.")
 		}
@@ -143,6 +148,47 @@ func Bootstrap(ctx context.Context, projectID string, workspaceDir string, s3Cli
 
 	slog.Info("Vite dev server is accepting connections on port 3000")
 	return cmdVite, nil
+}
+
+func scaffoldFreshWorkspace(ctx context.Context, workspaceDir string) error {
+	// Warm-pool PVCs outlive individual sandbox pods. A failed or previous
+	// bootstrap can therefore leave dotfiles such as .vite behind. create-vite
+	// prompts before scaffolding into a non-empty directory and, because this
+	// process has no interactive stdin, treats EOF as "cancel" while still
+	// exiting successfully. Start from a genuinely empty directory instead.
+	if err := emptyWorkspace(workspaceDir); err != nil {
+		return fmt.Errorf("failed to clear stale workspace before scaffolding: %w", err)
+	}
+
+	slog.Info("Running npm create vite...")
+	if err := npmCmd(ctx, workspaceDir, "create", "vite@latest", ".", "--", "--template", "react-ts").Run(); err != nil {
+		return fmt.Errorf("failed to run npm create vite: %w", err)
+	}
+
+	// create-vite exits 0 when its non-empty-directory prompt is cancelled, so
+	// the process status alone is not proof that scaffolding succeeded.
+	if _, err := os.Stat(filepath.Join(workspaceDir, "package.json")); err != nil {
+		return fmt.Errorf("npm create vite completed without package.json: %w", err)
+	}
+	return nil
+}
+
+// emptyWorkspace removes every entry from workspaceDir, including dotfiles.
+// filepath.Glob("*") and shell-style `rm -rf *` both miss dotfiles, which is
+// precisely how stale Vite state survived on warm-pool PVCs.
+func emptyWorkspace(workspaceDir string) error {
+	entries, err := os.ReadDir(workspaceDir)
+	if err != nil {
+		return err
+	}
+
+	for _, entry := range entries {
+		if err := os.RemoveAll(filepath.Join(workspaceDir, entry.Name())); err != nil {
+			return fmt.Errorf("remove %q: %w", entry.Name(), err)
+		}
+	}
+
+	return nil
 }
 
 const (

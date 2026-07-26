@@ -3,6 +3,8 @@ package agent
 import (
 	"context"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,6 +12,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	amis3 "github.com/mmjsmohit/amiable/internal/s3"
 )
 
 // writeViteConfig writes the given content to vite.config.ts in a fresh temp
@@ -22,6 +26,148 @@ func writeViteConfig(t *testing.T, content string) (workspaceDir, configPath str
 		t.Fatalf("failed to write vite.config.ts fixture: %v", err)
 	}
 	return workspaceDir, configPath
+}
+
+func TestEmptyWorkspaceRemovesVisibleAndHiddenEntries(t *testing.T) {
+	workspaceDir := t.TempDir()
+
+	fixtures := map[string]string{
+		"package-lock.json": "{}",
+		".vite/deps/cache":  "stale",
+		"src/App.tsx":       "export default function App() {}",
+		".env.local":        "SECRET=stale",
+	}
+	for name, content := range fixtures {
+		path := filepath.Join(workspaceDir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatalf("create fixture directory %q: %v", name, err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+			t.Fatalf("write fixture %q: %v", name, err)
+		}
+	}
+
+	if err := emptyWorkspace(workspaceDir); err != nil {
+		t.Fatalf("emptyWorkspace: %v", err)
+	}
+
+	entries, err := os.ReadDir(workspaceDir)
+	if err != nil {
+		t.Fatalf("read emptied workspace: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("workspace still contains %v", entries)
+	}
+}
+
+func TestEmptyWorkspaceLeavesTheMountDirectoryInPlace(t *testing.T) {
+	workspaceDir := t.TempDir()
+	if err := emptyWorkspace(workspaceDir); err != nil {
+		t.Fatalf("emptyWorkspace: %v", err)
+	}
+
+	info, err := os.Stat(workspaceDir)
+	if err != nil {
+		t.Fatalf("workspace directory was removed: %v", err)
+	}
+	if !info.IsDir() {
+		t.Fatalf("workspace path is no longer a directory: %v", info.Mode())
+	}
+}
+
+func TestScaffoldFreshWorkspaceRejectsCreateViteCancellation(t *testing.T) {
+	workspaceDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workspaceDir, ".vite"), []byte("stale"), 0644); err != nil {
+		t.Fatalf("write stale fixture: %v", err)
+	}
+
+	installFakeNPM(t, `#!/bin/sh
+exit 0
+`)
+
+	err := scaffoldFreshWorkspace(context.Background(), workspaceDir)
+	if err == nil || !strings.Contains(err.Error(), "without package.json") {
+		t.Fatalf("expected successful-but-cancelled create-vite to be rejected, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(workspaceDir, ".vite")); !os.IsNotExist(err) {
+		t.Fatalf("stale dotfile survived scaffold preparation: %v", err)
+	}
+}
+
+func TestScaffoldFreshWorkspaceClearsStaleFilesBeforeNPM(t *testing.T) {
+	workspaceDir := t.TempDir()
+	for _, name := range []string{".vite", "package-lock.json"} {
+		if err := os.WriteFile(filepath.Join(workspaceDir, name), []byte("stale"), 0644); err != nil {
+			t.Fatalf("write stale fixture %q: %v", name, err)
+		}
+	}
+
+	installFakeNPM(t, `#!/bin/sh
+if [ "$(find . -mindepth 1 -maxdepth 1 | wc -l)" -ne 0 ]; then
+  echo "workspace was not empty" >&2
+  exit 23
+fi
+printf '{}\n' > package.json
+`)
+
+	if err := scaffoldFreshWorkspace(context.Background(), workspaceDir); err != nil {
+		t.Fatalf("scaffoldFreshWorkspace: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(workspaceDir, "package.json")); err != nil {
+		t.Fatalf("fake scaffold did not create package.json: %v", err)
+	}
+}
+
+func TestBootstrapDoesNotClearWorkspaceWhenS3LookupFails(t *testing.T) {
+	workspaceDir := t.TempDir()
+	stalePath := filepath.Join(workspaceDir, ".vite", "deps", "cache")
+	if err := os.MkdirAll(filepath.Dir(stalePath), 0755); err != nil {
+		t.Fatalf("create stale fixture directory: %v", err)
+	}
+	if err := os.WriteFile(stalePath, []byte("must survive"), 0644); err != nil {
+		t.Fatalf("write stale fixture: %v", err)
+	}
+
+	npmCalled := filepath.Join(t.TempDir(), "npm-called")
+	installFakeNPM(t, "#!/bin/sh\ntouch "+npmCalled+"\nexit 0\n")
+
+	failingS3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "temporary S3 failure", http.StatusServiceUnavailable)
+	}))
+	defer failingS3.Close()
+
+	s3Client, err := amis3.NewClient(context.Background(), amis3.Config{
+		Bucket:    "test-bucket",
+		Region:    "us-east-1",
+		Endpoint:  failingS3.URL,
+		AccessKey: "test-access-key",
+		SecretKey: "test-secret-key",
+	})
+	if err != nil {
+		t.Fatalf("create S3 client: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := Bootstrap(ctx, "existing-project", workspaceDir, s3Client); err == nil || !strings.Contains(err.Error(), "failed to check S3 workspace existence") {
+		t.Fatalf("expected S3 lookup failure, got %v", err)
+	}
+	if got, err := os.ReadFile(stalePath); err != nil || string(got) != "must survive" {
+		t.Fatalf("workspace was modified after uncertain S3 lookup: content=%q err=%v", got, err)
+	}
+	if _, err := os.Stat(npmCalled); !os.IsNotExist(err) {
+		t.Fatalf("npm ran after uncertain S3 lookup: %v", err)
+	}
+}
+
+func installFakeNPM(t *testing.T, script string) {
+	t.Helper()
+	binDir := t.TempDir()
+	npmPath := filepath.Join(binDir, "npm")
+	if err := os.WriteFile(npmPath, []byte(script), 0755); err != nil {
+		t.Fatalf("write fake npm: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
 func TestPatchViteConfigExistingServer(t *testing.T) {
