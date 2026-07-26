@@ -3,6 +3,7 @@
 import React, { useState, useEffect, useRef } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { apiUrl } from "../../../lib/api-url";
+import { sandboxUrls } from "../../../lib/sandbox-urls.mjs";
 
 interface Project {
   id: string;
@@ -83,9 +84,12 @@ export default function ProjectWorkspace() {
 
   // Compute router domain from env or default to localhost mapping
   const routerDomain = process.env.NEXT_PUBLIC_ROUTER_DOMAIN || "127.0.0.1.nip.io:8080";
-  const isLocal = routerDomain === "localhost";
-  const sandboxApiUrl = session ? (isLocal ? "http://localhost:5000" : `http://${session.sandboxId}.5000.${routerDomain}`) : "";
-  const previewUrl = session ? (isLocal ? "http://localhost:3000" : `http://${session.sandboxId}.3000.${routerDomain}`) : "";
+  const endpoints = session
+    ? sandboxUrls(session.sandboxId, session.gatewayUrl, routerDomain)
+    : null;
+  const sandboxApiUrl = endpoints?.api || "";
+  const previewUrl = endpoints?.preview || "";
+  const websocketUrl = endpoints?.websocket || "";
 
   // 1. Fetch project info and manage session on mount
   useEffect(() => {
@@ -330,9 +334,8 @@ export default function ProjectWorkspace() {
     });
 
     // WebSocket connection
-    const wsUrl = isLocal ? "ws://localhost:5000/api/v1/ws" : `ws://${session.sandboxId}.5000.${routerDomain}/api/v1/ws`;
-    slogDebug(`Connecting WebSocket to: ${wsUrl}`);
-    const ws = new WebSocket(wsUrl);
+    slogDebug(`Connecting WebSocket to: ${websocketUrl}`);
+    const ws = new WebSocket(websocketUrl);
     wsRef.current = ws;
 
     ws.onopen = () => {
