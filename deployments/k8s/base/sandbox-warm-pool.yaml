@@ -1,0 +1,14 @@
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxWarmPool
+metadata:
+  name: react-agent-warm-pool
+  namespace: default
+spec:
+  replicas: 2 # Number of pre-warmed Sandbox resources to keep ready
+  sandboxTemplateRef:
+    name: react-agent-template
+  updateStrategy:
+    # Template changes do not replace existing warm Sandboxes. OnReplenish
+    # creates replacements as eligible Sandbox resources are claimed or
+    # explicitly removed by the one-at-a-time rotation procedure.
+    type: OnReplenish

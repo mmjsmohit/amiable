@@ -17,10 +17,10 @@ spec:
     spec:
       containers:
         - name: llm-proxy
-          # Pinned tag, not :latest — a mutable tag makes rollouts
-          # unreproducible (replicas can land on different builds) and there is
-          # nothing to roll back to. Keep in sync with IMAGE_TAG in the Makefile.
-          image: mmjsmohit/llm-proxy:v0.1.0
+          # Kustomize replacement anchor only; this tag is intentionally not a
+          # deployable default. Make and production automation must replace it
+          # with a verified public GHCR @sha256 reference before applying.
+          image: mmjsmohit/llm-proxy:seed-required
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8090

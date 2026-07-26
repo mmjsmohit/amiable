@@ -1,0 +1,50 @@
+name: Setup guarded Kubernetes access
+description: Installs kubectl, decodes a temporary kubeconfig, and verifies the exact context.
+inputs:
+  kubeconfig-b64:
+    description: Base64-encoded kubeconfig
+    required: true
+  expected-context:
+    description: Exact kubectl context expected for production
+    required: true
+  kubectl-version:
+    description: kubectl version
+    required: false
+    default: v1.36.0
+outputs:
+  kubeconfig:
+    description: Temporary kubeconfig path
+    value: ${{ steps.configure.outputs.kubeconfig }}
+runs:
+  using: composite
+  steps:
+    - name: Install kubectl
+      shell: bash
+      env:
+        VERSION: ${{ inputs.kubectl-version }}
+      run: |
+        set -Eeuo pipefail
+        [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+        curl --fail --location --silent --show-error "https://dl.k8s.io/release/$VERSION/bin/linux/amd64/kubectl" -o "$RUNNER_TEMP/kubectl"
+        curl --fail --location --silent --show-error "https://dl.k8s.io/release/$VERSION/bin/linux/amd64/kubectl.sha256" -o "$RUNNER_TEMP/kubectl.sha256"
+        printf '%s  %s\n' "$(cat "$RUNNER_TEMP/kubectl.sha256")" "$RUNNER_TEMP/kubectl" | sha256sum --check --status
+        chmod 0755 "$RUNNER_TEMP/kubectl"
+        printf '%s\n' "$RUNNER_TEMP" >>"$GITHUB_PATH"
+    - id: configure
+      name: Decode and validate kubeconfig
+      shell: bash
+      env:
+        KUBECONFIG_B64: ${{ inputs.kubeconfig-b64 }}
+        EXPECTED_CONTEXT: ${{ inputs.expected-context }}
+      run: |
+        set -Eeuo pipefail
+        set +x
+        umask 077
+        path="$RUNNER_TEMP/kubeconfig"
+        printf '%s' "$KUBECONFIG_B64" | base64 --decode >"$path"
+        chmod 0600 "$path"
+        unset KUBECONFIG_B64
+        actual=$(KUBECONFIG="$path" kubectl config current-context)
+        [[ -n "$EXPECTED_CONTEXT" && "$actual" == "$EXPECTED_CONTEXT" ]] || { printf 'Unexpected Kubernetes context.\n' >&2; rm -f "$path"; exit 1; }
+        KUBECONFIG="$path" kubectl cluster-info >/dev/null
+        printf 'kubeconfig=%s\n' "$path" >>"$GITHUB_OUTPUT"

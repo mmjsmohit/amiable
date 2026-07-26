@@ -1,0 +1,49 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: sandbox-router
+  namespace: default
+  annotations:
+    nginx.org/ssl-redirect: "true"
+    nginx.org/websocket-services: "sandbox-router-svc"
+    nginx.org/proxy-read-timeout: "3600s"
+    nginx.org/proxy-send-timeout: "3600s"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - "${ROUTER_DOMAIN}"
+        - "*.5000.${ROUTER_DOMAIN}"
+        - "*.3000.${ROUTER_DOMAIN}"
+      secretName: router-tls
+  rules:
+    - host: "${ROUTER_DOMAIN}"
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: sandbox-router-svc
+                port:
+                  number: 8080
+    - host: "*.5000.${ROUTER_DOMAIN}"
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: sandbox-router-svc
+                port:
+                  number: 8080
+    - host: "*.3000.${ROUTER_DOMAIN}"
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: sandbox-router-svc
+                port:
+                  number: 8080

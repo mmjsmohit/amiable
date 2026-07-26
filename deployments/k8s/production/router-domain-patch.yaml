@@ -1,0 +1,13 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sandbox-router-deployment
+  namespace: default
+spec:
+  template:
+    spec:
+      containers:
+        - name: router
+          env:
+            - name: ROUTER_DOMAIN
+              value: "${ROUTER_DOMAIN}"

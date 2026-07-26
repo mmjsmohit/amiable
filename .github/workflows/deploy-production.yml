@@ -1,0 +1,158 @@
+name: Deploy production data plane
+on:
+  workflow_dispatch:
+    inputs:
+      image_ref:
+        description: Full SHA, sha-<SHA>, or protected v* tag
+        required: true
+        type: string
+permissions: {}
+jobs:
+  main-only:
+    runs-on: ubuntu-latest
+    permissions: {contents: read}
+    steps:
+      - env: {EVENT_REF: '${{ github.ref }}'}
+        run: |
+          set -Eeuo pipefail
+          [[ "$EVENT_REF" == refs/heads/main ]] || { echo 'Dispatch production from refs/heads/main only.' >&2; exit 1; }
+  preflight:
+    needs: main-only
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+      attestations: read
+    outputs:
+      commit: ${{ steps.ref.outputs.resolved_commit }}
+      release_tag: ${{ steps.ref.outputs.release_tag }}
+      llm_proxy_ref: ${{ steps.images.outputs.llm_proxy_ref }}
+      llm_proxy_child_digest: ${{ steps.images.outputs.llm_proxy_child_digest }}
+      sandbox_router_ref: ${{ steps.images.outputs.sandbox_router_ref }}
+      sandbox_router_child_digest: ${{ steps.images.outputs.sandbox_router_child_digest }}
+      react_agent_runner_ref: ${{ steps.images.outputs.react_agent_runner_ref }}
+      react_agent_runner_child_digest: ${{ steps.images.outputs.react_agent_runner_child_digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
+      - uses: imjasonh/setup-crane@v0.4
+      - id: ref
+        env: {IMAGE_REF: '${{ inputs.image_ref }}'}
+        run: .github/scripts/verify-ref.sh "$IMAGE_REF"
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: images
+        env:
+          COMMIT: ${{ steps.ref.outputs.resolved_commit }}
+          SHA_TAG: ${{ steps.ref.outputs.sha_tag }}
+          RELEASE_TAG: ${{ steps.ref.outputs.release_tag }}
+          GHCR_OWNER: mmjsmohit
+        run: |
+          set -Eeuo pipefail
+          REGISTRY_ACCESS=authenticated .github/scripts/resolve-image-digests.sh "$COMMIT" "${RELEASE_TAG:-$SHA_TAG}"
+      - env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RESOLVED_COMMIT: ${{ steps.ref.outputs.resolved_commit }}
+          P: ${{ steps.images.outputs.llm_proxy_ref }}
+          R: ${{ steps.images.outputs.sandbox_router_ref }}
+          A: ${{ steps.images.outputs.react_agent_runner_ref }}
+        run: .github/scripts/verify-image-attestations.sh "$P" "$R" "$A"
+      - env:
+          COMMIT: ${{ steps.ref.outputs.resolved_commit }}
+          SHA_TAG: ${{ steps.ref.outputs.sha_tag }}
+          RELEASE_TAG: ${{ steps.ref.outputs.release_tag }}
+          P: ${{ steps.images.outputs.llm_proxy_ref }}
+          R: ${{ steps.images.outputs.sandbox_router_ref }}
+          A: ${{ steps.images.outputs.react_agent_runner_ref }}
+        run: |
+          set -Eeuo pipefail
+          docker logout ghcr.io >/dev/null 2>&1 || true; rm -rf "$HOME/.docker"
+          anon=$(mktemp -d); printf '{"auths":{}}\n' >"$anon/config.json"
+          DOCKER_CONFIG="$anon" .github/scripts/resolve-image-digests.sh "$COMMIT" "${RELEASE_TAG:-$SHA_TAG}"
+          for pair in "p $P" "r $R" "a $A"; do read -r n ref <<<"$pair"; DOCKER_CONFIG="$anon" crane pull --platform linux/amd64 "$ref" "$RUNNER_TEMP/$n.tar"; rm -f "$RUNNER_TEMP/$n.tar"; done
+          rm -rf "$anon"
+  deploy:
+    needs: preflight
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    concurrency: {group: production-data-plane, cancel-in-progress: false}
+    permissions: {contents: read}
+    environment:
+      name: production
+      url: https://${{ vars.ROUTER_DOMAIN }}/healthz
+    env:
+      ROUTER_DOMAIN: ${{ vars.ROUTER_DOMAIN }}
+      CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
+      CLOUDFLARE_ZONE_NAME: ${{ vars.CLOUDFLARE_ZONE_NAME }}
+      ACME_EMAIL: ${{ vars.ACME_EMAIL }}
+      GHCR_OWNER: ${{ vars.GHCR_OWNER }}
+      INGRESS_CHART_VERSION: ${{ vars.INGRESS_CHART_VERSION }}
+      INGRESS_CONTROLLER_VERSION: ${{ vars.INGRESS_CONTROLLER_VERSION }}
+      CERT_MANAGER_VERSION: ${{ vars.CERT_MANAGER_VERSION }}
+      AGENT_SANDBOX_VERSION: ${{ vars.AGENT_SANDBOX_VERSION }}
+      DNS_TTL: ${{ vars.DNS_TTL }}
+      LLM_PROXY_REF: ${{ needs.preflight.outputs.llm_proxy_ref }}
+      LLM_PROXY_CHILD_DIGEST: ${{ needs.preflight.outputs.llm_proxy_child_digest }}
+      SANDBOX_ROUTER_REF: ${{ needs.preflight.outputs.sandbox_router_ref }}
+      SANDBOX_ROUTER_CHILD_DIGEST: ${{ needs.preflight.outputs.sandbox_router_child_digest }}
+      REACT_AGENT_RUNNER_REF: ${{ needs.preflight.outputs.react_agent_runner_ref }}
+      REACT_AGENT_RUNNER_CHILD_DIGEST: ${{ needs.preflight.outputs.react_agent_runner_child_digest }}
+      RESOLVED_COMMIT: ${{ needs.preflight.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {ref: '${{ needs.preflight.outputs.commit }}', fetch-depth: 0}
+      - uses: imjasonh/setup-crane@v0.4
+      - name: Assert immutable production contract and install pinned clients
+        run: |
+          set -Eeuo pipefail
+          [[ "$GHCR_OWNER" == mmjsmohit && "$INGRESS_CHART_VERSION" == 2.6.1 && "$INGRESS_CONTROLLER_VERSION" == 5.5.1 && "$CERT_MANAGER_VERSION" == v1.21.0 && "$AGENT_SANDBOX_VERSION" == v0.5.0 && "$DNS_TTL" == 300 ]]
+          kv=v5.7.1; curl -fsSL "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize/$kv/kustomize_${kv}_linux_amd64.tar.gz" | tar -xz -C "$RUNNER_TEMP"
+          curl -fsSL https://github.com/vi/websocat/releases/download/v1.14.1/websocat.x86_64-unknown-linux-musl -o "$RUNNER_TEMP/websocat"
+          printf '%s  %s\n' \
+            '66f8dd3a0394761556339117f8bb5123bddefd44e087af2a72ec22b0bd08d514' \
+            "$RUNNER_TEMP/websocat" | sha256sum -c -
+          chmod 0755 "$RUNNER_TEMP/websocat"; echo "$RUNNER_TEMP" >>"$GITHUB_PATH"
+      - id: kube
+        uses: ./.github/actions/setup-kube
+        with:
+          kubeconfig-b64: ${{ secrets.LKE_KUBECONFIG_B64 }}
+          expected-context: ${{ vars.EXPECTED_KUBE_CONTEXT }}
+      - name: Install and verify pinned dependencies
+        env: {KUBECONFIG: '${{ steps.kube.outputs.kubeconfig }}'}
+        run: |
+          set -Eeuo pipefail
+          kubectl apply --server-side -f "https://github.com/kubernetes-sigs/agent-sandbox/releases/download/$AGENT_SANDBOX_VERSION/manifest.yaml"
+          kubectl apply --server-side -f "https://github.com/kubernetes-sigs/agent-sandbox/releases/download/$AGENT_SANDBOX_VERSION/extensions.yaml"
+          kubectl wait --for=condition=Available --timeout=5m -n agent-sandbox-system deployment --all
+          [[ $(kubectl get deployments -n agent-sandbox-system -o json | jq -r '[.items[].spec.template.spec.containers[].image]|unique|join(",")') == registry.k8s.io/agent-sandbox/agent-sandbox-controller:v0.5.0 ]]
+          if kubectl get ingressclass nginx >/dev/null 2>&1; then kubectl get ingressclass nginx -o json | jq -e '.spec.controller=="nginx.org/ingress-controller" and .metadata.labels["app.kubernetes.io/managed-by"]=="Helm" and .metadata.annotations["meta.helm.sh/release-name"]=="nginx-ingress" and .metadata.annotations["meta.helm.sh/release-namespace"]=="nginx-ingress"' >/dev/null; fi
+          helm upgrade --install nginx-ingress oci://ghcr.io/nginx/charts/nginx-ingress --version 2.6.1 -n nginx-ingress --create-namespace --wait --timeout 10m --set controller.ingressClass.name=nginx --set controller.ingressClass.create=true --set controller.service.type=LoadBalancer --set controller.replicaCount=2
+          helm repo add jetstack https://charts.jetstack.io --force-update
+          helm upgrade --install cert-manager jetstack/cert-manager --version v1.21.0 -n cert-manager --create-namespace --wait --timeout 10m --set crds.enabled=true
+          [[ $(kubectl get deploy nginx-ingress-controller -n nginx-ingress -o jsonpath='{.spec.template.spec.containers[0].image}') == nginx/nginx-ingress:5.5.1 ]]
+          for d in cert-manager cert-manager-cainjector cert-manager-webhook; do [[ $(kubectl get deploy "$d" -n cert-manager -o jsonpath='{.spec.template.spec.containers[0].image}') == quay.io/jetstack/$d-controller:v1.21.0 || $(kubectl get deploy "$d" -n cert-manager -o jsonpath='{.spec.template.spec.containers[0].image}') == quay.io/jetstack/$d:v1.21.0 ]]; done
+      - id: rollout
+        env:
+          KUBECONFIG: ${{ steps.kube.outputs.kubeconfig }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_REGION: ${{ secrets.R2_REGION }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY: ${{ secrets.R2_ACCESS_KEY }}
+          R2_SECRET_KEY: ${{ secrets.R2_SECRET_KEY }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: .github/scripts/deploy-production.sh
+      - if: failure()
+        env: {KUBECONFIG: '${{ steps.kube.outputs.kubeconfig }}'}
+        run: kubectl get deployments,sandboxes,sandboxclaims,sandboxwarmpools,ingresses,certificates,orders,challenges -A -o wide || true
+      - if: always()
+        run: rm -rf "$RUNNER_TEMP/kubeconfig" "$RUNNER_TEMP"/*secret* "$RUNNER_TEMP/managed-resources" "$RUNNER_TEMP"/*previous.json "$RUNNER_TEMP/production-rendered.yaml"
+      - if: success()
+        env: {SUMMARY: '${{ steps.rollout.outputs.summary_file }}'}
+        run: |
+          echo '## Production deployment result' >>"$GITHUB_STEP_SUMMARY"
+          jq -r 'to_entries[]|"- **\(.key)**: `\(.value|tostring)`"' "$SUMMARY" >>"$GITHUB_STEP_SUMMARY"

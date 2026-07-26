@@ -1,0 +1,83 @@
+name: Verify exact commit
+
+on:
+  workflow_call:
+    inputs:
+      sha:
+        description: Full immutable commit SHA to verify
+        required: true
+        type: string
+      build_images:
+        description: Build all production images without pushing
+        required: false
+        default: true
+        type: boolean
+    outputs:
+      verified_sha:
+        description: SHA emitted only after all enabled checks pass
+        value: ${{ jobs.verify.outputs.verified_sha }}
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      verified_sha: ${{ steps.complete.outputs.verified_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha }}
+          fetch-depth: 0
+      - name: Verify immutable checkout
+        env:
+          EXPECTED_SHA: ${{ inputs.sha }}
+        run: |
+          set -Eeuo pipefail
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git rev-parse HEAD)" == "$EXPECTED_SHA" ]]
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Install manifest tooling
+        run: |
+          set -Eeuo pipefail
+          python3 -m pip install --user --disable-pip-version-check 'PyYAML==6.0.3'
+          mkdir -p "$RUNNER_TEMP/bin"
+          GOBIN="$RUNNER_TEMP/bin" go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
+          KUSTOMIZE_VERSION=v5.7.1
+          curl --fail --location --silent --show-error "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize/$KUSTOMIZE_VERSION/kustomize_${KUSTOMIZE_VERSION}_linux_amd64.tar.gz" | tar -xz -C "$RUNNER_TEMP"
+          printf '%s\n' "$RUNNER_TEMP/bin" >>"$GITHUB_PATH"
+          printf '%s\n' "$RUNNER_TEMP" >>"$GITHUB_PATH"
+      - name: Test source and automation contracts
+        run: |
+          set -Eeuo pipefail
+          go test ./...
+          .github/scripts/test-automation.sh
+      - if: inputs.build_images
+        uses: docker/setup-buildx-action@v3
+      - if: inputs.build_images
+        name: Build linux/amd64 images without publishing
+        env:
+          SHA: ${{ inputs.sha }}
+        run: |
+          set -Eeuo pipefail
+          for pair in \
+            'llm-proxy deployments/docker/llm-proxy/Dockerfile' \
+            'sandbox-router deployments/docker/sandbox-router/Dockerfile' \
+            'react-agent-runner deployments/docker/secondary-backend/Dockerfile'; do
+            read -r image dockerfile <<<"$pair"
+            docker buildx build --platform linux/amd64 --load \
+              --label 'org.opencontainers.image.source=https://github.com/mmjsmohit/amiable' \
+              --label "org.opencontainers.image.revision=$SHA" \
+              --tag "local/$image:sha-$SHA" --file "$dockerfile" .
+          done
+      - id: complete
+        name: Mark exact commit verified
+        env:
+          VERIFIED_SHA: ${{ inputs.sha }}
+        run: printf 'verified_sha=%s\n' "$VERIFIED_SHA" >>"$GITHUB_OUTPUT"
