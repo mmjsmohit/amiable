@@ -176,6 +176,7 @@ export default function ProjectWorkspace() {
 
     // Heartbeat loop
     const token = localStorage.getItem("amiable_token");
+    if (!token) return;
     const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
     const heartbeatInterval = setInterval(() => {
       fetch(`${apiUrl}/api/sessions/heartbeat`, {
