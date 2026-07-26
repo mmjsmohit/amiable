@@ -1,14 +1,32 @@
 #!/usr/bin/env bash
+# Live smoke test: prove a bare SandboxClaim adopts a pre-existing warm Sandbox,
+# that the adopted sandbox is bound over HTTP (authenticated), and that the
+# workspace and its preview actually come up.
+#
+# The claim deliberately carries no env and no volumeClaimTemplates: in
+# agent-sandbox v0.5.0 either of those makes the SandboxClaim controller bypass
+# warm-pool adoption and cold-create a Sandbox plus a fresh PVC. The project is
+# therefore delivered afterwards by POST /api/v1/project, which is also why the
+# preview cannot be asserted until that bind has completed — Vite does not start
+# until a project is bound.
 set -Eeuo pipefail
 : "${ROUTER_DOMAIN:?}"
+
+# A single reserved project ID, reused by every deployment, so the smoke test
+# overwrites one S3 object instead of leaving a new workspace archive behind on
+# every deploy.
+smoke_project="deploy-smoke"
+
 claim="deploy-smoke-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}"
 claim=${claim,,}; claim=${claim:0:63}; claim=${claim%-}
 cleanup() { kubectl delete sandboxclaim "$claim" -n default --ignore-not-found --wait=false >/dev/null 2>&1 || true; }
 trap cleanup EXIT
+
 pool_uid=$(kubectl get sandboxwarmpool react-agent-warm-pool -n default -o jsonpath='{.metadata.uid}')
 preclaim=$(kubectl get sandboxes -n default -o json)
 mapfile -t warm_names < <(jq -r --arg uid "$pool_uid" '.items[]|select(any(.metadata.ownerReferences[]?;.kind=="SandboxWarmPool" and .uid==$uid))|.metadata.name' <<<"$preclaim")
 (( ${#warm_names[@]} > 0 )) || { printf 'No pool-owned Sandbox available for adoption test.\n' >&2; exit 1; }
+
 cat <<EOF | kubectl apply -f - >/dev/null
 apiVersion: extensions.agents.x-k8s.io/v1beta1
 kind: SandboxClaim
@@ -27,11 +45,87 @@ claim_uid=$(kubectl get sandboxclaim "$claim" -n default -o jsonpath='{.metadata
 adopted=$(kubectl get sandbox "$sandbox" -n default -o json)
 jq -e --arg uid "$claim_uid" --arg name "$claim" --arg pool_uid "$pool_uid" 'any(.metadata.ownerReferences[]?;.kind=="SandboxClaim" and .uid==$uid and .name==$name) and all(.metadata.ownerReferences[]?;(.kind!="SandboxWarmPool" or .uid!=$pool_uid))' <<<"$adopted" >/dev/null || { printf 'Warm Sandbox ownership did not transfer to the SandboxClaim.\n' >&2; exit 1; }
 kubectl wait sandbox "$sandbox" -n default --for=condition=Ready --timeout=10m
-curl --fail --silent --show-error "https://$sandbox.5000.$ROUTER_DOMAIN/api/v1/status" >/dev/null
+
+agent="https://$sandbox.5000.$ROUTER_DOMAIN"
+
+# Pod readiness must mean "the process answers", nothing more: a warm Sandbox has
+# to reach Ready while still unbound or a claim could never adopt it.
+curl --fail --silent --show-error "$agent/api/v1/status" >/dev/null
+curl --fail --silent --show-error "$agent/readyz" >/dev/null
+
+# Workspace serviceability is the separate signal, and it must still be negative:
+# nothing has bound a project yet, so there is no workspace and no Vite.
+workspacez=$(curl --silent --output /dev/null --write-out '%{http_code}' "$agent/workspacez")
+[[ "$workspacez" == 503 ]] || { printf 'Unbound sandbox reported /workspacez %s, want 503.\n' "$workspacez" >&2; exit 1; }
+
+# The bind endpoint is reachable through the public, unauthenticated Sandbox
+# Router, and binding decides whose workspace this sandbox downloads from S3.
+# An unsigned bind must be refused.
+unsigned=$(curl --silent --output /dev/null --write-out '%{http_code}' \
+  -X POST -H 'Content-Type: application/json' \
+  --data "{\"project_id\":\"$smoke_project\"}" "$agent/api/v1/project")
+[[ "$unsigned" == 401 ]] || { printf 'Unsigned bind returned %s, want 401.\n' "$unsigned" >&2; exit 1; }
+
+# Now bind for real, signed the way the primary backend signs it: HMAC-SHA256 of
+# "<unix-timestamp>.<hex sha256 of body>" over the shared secret. The secret is
+# read out of the cluster Secret the sandbox itself is injected from, so the two
+# sides cannot drift, and it is passed to python3 through the environment rather
+# than argv so it never appears in the process table.
+SANDBOX_BIND_SECRET=$(kubectl get secret amiable-secrets -n default -o jsonpath='{.data.sandbox-bind-secret}' | base64 -d)
+[[ -n "$SANDBOX_BIND_SECRET" ]] || { printf 'amiable-secrets has no sandbox-bind-secret; binds cannot be authenticated.\n' >&2; exit 1; }
+export SANDBOX_BIND_SECRET
+
+bind_body="{\"project_id\":\"$smoke_project\"}"
+read -r bind_ts bind_sig < <(BIND_BODY="$bind_body" python3 - <<'PY'
+import hashlib, hmac, os, time
+secret = os.environ["SANDBOX_BIND_SECRET"].encode()
+body = os.environ["BIND_BODY"].encode()
+ts = str(int(time.time()))
+canonical = f"{ts}.{hashlib.sha256(body).hexdigest()}".encode()
+print(ts, hmac.new(secret, canonical, hashlib.sha256).hexdigest())
+PY
+)
+
+bind_status=$(curl --silent --output /dev/null --write-out '%{http_code}' \
+  -X POST -H 'Content-Type: application/json' \
+  -H "X-Amiable-Bind-Timestamp: $bind_ts" \
+  -H "X-Amiable-Bind-Signature: $bind_sig" \
+  --data "$bind_body" "$agent/api/v1/project")
+# 202 = binding accepted and bootstrap started, 200 = already bound to this
+# project (a retried smoke run against a sandbox that is still around).
+[[ "$bind_status" == 202 || "$bind_status" == 200 ]] || { printf 'Signed bind returned %s, want 202 or 200.\n' "$bind_status" >&2; exit 1; }
+
+# Bootstrap (S3 rehydrate or scaffold, npm install, Vite) runs in the background
+# and is budgeted at 5 minutes per attempt, so poll rather than assume. A
+# terminal failure publishes bootstrap_error and answers without Retry-After, so
+# stop immediately instead of polling out the whole window.
+deadline=$(( $(date +%s) + 600 ))
+until [[ "$(curl --silent --output /dev/null --write-out '%{http_code}' "$agent/workspacez")" == 200 ]]; do
+  status=$(curl --fail --silent --show-error "$agent/api/v1/status" || echo '{}')
+  if bootstrap_error=$(jq -er '.bootstrap_error' <<<"$status" 2>/dev/null); then
+    printf 'Workspace bootstrap failed terminally: %s\n' "$bootstrap_error" >&2
+    exit 1
+  fi
+  (( $(date +%s) < deadline )) || { printf 'Workspace never became ready; last status: %s\n' "$status" >&2; exit 1; }
+  sleep 10
+done
+
+jq -e --arg pid "$smoke_project" '.bound == true and .project_id == $pid and .workspace_ready == true and (has("bootstrap_error") | not)' \
+  < <(curl --fail --silent --show-error "$agent/api/v1/status") >/dev/null \
+  || { printf 'Bound sandbox did not report a ready workspace for %s.\n' "$smoke_project" >&2; exit 1; }
+
 # This endpoint is a broadcast stream and intentionally does not echo client
 # frames. A clean close after sending a text frame proves upgrade + bidirectional
 # frame handling without waiting for unrelated agent activity.
 printf '{"type":"deployment_smoke"}\n' | timeout 30 websocat -E "wss://$sandbox.5000.$ROUTER_DOMAIN/api/v1/ws" >/dev/null
-preview=$(curl --fail --silent --show-error "https://$sandbox.3000.$ROUTER_DOMAIN/")
-[[ -n "$preview" ]] || { printf 'Preview response was empty.\n' >&2; exit 1; }
-printf 'Disposable claim %s validated Sandbox %s over HTTP, WSS, and preview.\n' "$claim" "$sandbox"
+
+# Vite is listening by the time /workspacez is 200, but the router's route to
+# port 3000 can still take a moment to settle, so retry rather than assert once.
+preview=""
+deadline=$(( $(date +%s) + 120 ))
+until preview=$(curl --fail --silent --show-error "https://$sandbox.3000.$ROUTER_DOMAIN/") && [[ -n "$preview" ]]; do
+  (( $(date +%s) < deadline )) || { printf 'Preview never responded with a body.\n' >&2; exit 1; }
+  sleep 5
+done
+
+printf 'Disposable claim %s validated Sandbox %s: warm adoption, authenticated bind, workspace, HTTP, WSS, and preview.\n' "$claim" "$sandbox"

@@ -77,8 +77,12 @@ spec:
             periodSeconds: 5
             failureThreshold: 6
           # Liveness only checks that the HTTP server itself is answering, so a
-          # slow or failed bootstrap does not crash-loop the pod (a failed
-          # bootstrap keeps the sandbox NOT READY and inspectable instead).
+          # slow or failed bootstrap does not crash-loop the pod. A failed
+          # bootstrap leaves the pod READY (readiness is process-only, see
+          # above) but reports status "failed" plus bootstrap_error on
+          # /api/v1/status, and every workspace-backed endpoint answers 503
+          # without Retry-After so clients stop polling. The pod stays up and
+          # inspectable instead of restarting in a loop.
           livenessProbe:
             httpGet:
               path: /api/v1/status
@@ -86,6 +90,26 @@ spec:
             initialDelaySeconds: 10
             periodSeconds: 15
           env:
+            # Shared secret used to authenticate POST /api/v1/project. The
+            # primary backend signs each bind request (HMAC over the body plus a
+            # timestamp) and the sandbox verifies it with this secret, because
+            # the Sandbox Router in front of port 5000 is a public,
+            # unauthenticated proxy — without this, anyone who guessed a warm
+            # sandbox name could bind it to another user's project and have it
+            # serve that project's workspace.
+            #
+            # It is injected HERE, through the SandboxTemplate, and never through
+            # SandboxClaim.spec.env: a claim carrying env makes the agent-sandbox
+            # v0.5.0 controller bypass warm-pool adoption and cold-create a
+            # Sandbox (plus a new PVC) per project.
+            #
+            # If the key is absent the sandbox rejects every bind rather than
+            # accepting unauthenticated ones.
+            - name: SANDBOX_BIND_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: amiable-secrets
+                  key: sandbox-bind-secret
             - name: LLM_PROVIDER
               value: "proxy"
             - name: LLM_PROXY_URL

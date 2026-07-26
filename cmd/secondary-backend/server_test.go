@@ -7,14 +7,21 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/mmjsmohit/amiable/internal/agent"
+	"github.com/mmjsmohit/amiable/internal/bindauth"
 	"github.com/mmjsmohit/amiable/internal/llm"
 	"github.com/mmjsmohit/amiable/internal/ws"
 )
+
+// testBindSecret is the shared secret both sides of the bind use in tests. The
+// bind endpoint fails closed without one, so every test that posts a bind has to
+// sign it.
+const testBindSecret = "test-bind-secret-0123456789"
 
 // stubProvider is a no-op llm.Provider; bind only needs one to be constructible.
 type stubProvider struct{}
@@ -27,6 +34,13 @@ func (stubProvider) ChatCompletion(ctx context.Context, req llm.ChatRequest) (*l
 // returns it alongside the projects it was asked to bootstrap.
 func testServer(t *testing.T, bootstrap func(ctx context.Context, projectID string) (*bootstrapResult, error)) (*agentServer, *bootstrapRecorder) {
 	t.Helper()
+	return testServerWithSecret(t, testBindSecret, bootstrap)
+}
+
+// testServerWithSecret is testServer with an explicit bind secret, so the
+// fail-closed behaviour of an unconfigured sandbox can be exercised too.
+func testServerWithSecret(t *testing.T, bindSecret string, bootstrap func(ctx context.Context, projectID string) (*bootstrapResult, error)) (*agentServer, *bootstrapRecorder) {
+	t.Helper()
 
 	rec := &bootstrapRecorder{done: make(chan string, 4)}
 	if bootstrap == nil {
@@ -37,6 +51,7 @@ func testServer(t *testing.T, bootstrap func(ctx context.Context, projectID stri
 	dir := t.TempDir()
 	srv := newAgentServer(
 		context.Background(),
+		bindSecret,
 		wsServer,
 		agent.NewRegistry(dir, wsServer),
 		func(projectID string) (llm.Provider, error) { return stubProvider{}, nil },
@@ -92,7 +107,7 @@ func TestBindProjectStartsBootstrap(t *testing.T) {
 		t.Fatal("workspace should not be ready before a bind")
 	}
 
-	w := postJSON(t, mux, "/api/v1/project", `{"project_id":"proj-123"}`)
+	w := postBind(t, mux, `{"project_id":"proj-123"}`)
 	if w.Code != http.StatusAccepted {
 		t.Fatalf("bind status = %d, want 202. Body: %s", w.Code, w.Body.String())
 	}
@@ -141,7 +156,7 @@ func TestBindProjectRejectsBadInput(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			srv, rec := testServer(t, nil)
-			w := postJSON(t, srv.routes(), "/api/v1/project", tc.body)
+			w := postBind(t, srv.routes(), tc.body)
 			if w.Code != tc.wantStatus {
 				t.Fatalf("status = %d, want %d. Body: %s", w.Code, tc.wantStatus, w.Body.String())
 			}
@@ -162,19 +177,19 @@ func TestBindProjectIdempotentAndExclusive(t *testing.T) {
 	srv, rec := testServer(t, nil)
 	mux := srv.routes()
 
-	if w := postJSON(t, mux, "/api/v1/project", `{"project_id":"proj-a"}`); w.Code != http.StatusAccepted {
+	if w := postBind(t, mux, `{"project_id":"proj-a"}`); w.Code != http.StatusAccepted {
 		t.Fatalf("first bind status = %d, want 202", w.Code)
 	}
 	rec.wait(t)
 
-	if w := postJSON(t, mux, "/api/v1/project", `{"project_id":"proj-a"}`); w.Code != http.StatusOK {
+	if w := postBind(t, mux, `{"project_id":"proj-a"}`); w.Code != http.StatusOK {
 		t.Fatalf("repeat bind status = %d, want 200", w.Code)
 	}
 	if got := rec.calls.Load(); got != 1 {
 		t.Errorf("bootstrap calls = %d, want 1 (repeat bind must not re-bootstrap)", got)
 	}
 
-	w := postJSON(t, mux, "/api/v1/project", `{"project_id":"proj-b"}`)
+	w := postBind(t, mux, `{"project_id":"proj-b"}`)
 	if w.Code != http.StatusConflict {
 		t.Fatalf("conflicting bind status = %d, want 409", w.Code)
 	}
@@ -183,29 +198,336 @@ func TestBindProjectIdempotentAndExclusive(t *testing.T) {
 	}
 }
 
-// TestBindReleasesBindingOnBootstrapFailure asserts a failed bootstrap does not
-// leave the sandbox permanently holding a project it never set up, so the bind
-// can be retried.
-func TestBindReleasesBindingOnBootstrapFailure(t *testing.T) {
+// TestBootstrapRetriesThenFailsTerminally asserts a failing bootstrap is retried
+// a bounded number of times and then gives up, keeping the project reservation.
+//
+// Keeping the reservation is deliberate. Releasing it would let a *different*
+// project be bound to a volume that already holds the remains of this project's
+// half-built workspace. Holding it means the volume can only ever be finished
+// for the project it belongs to, and the claim stays attributable so the primary
+// backend can reclaim it. The terminal failure is published instead, so callers
+// stop polling rather than waiting forever for a workspace that will never come.
+func TestBootstrapRetriesThenFailsTerminally(t *testing.T) {
 	srv, rec := testServer(t, func(ctx context.Context, projectID string) (*bootstrapResult, error) {
 		return nil, fmt.Errorf("npm install exploded")
 	})
+	srv.retryDelay = time.Millisecond
+	mux := srv.routes()
 
-	if w := postJSON(t, srv.routes(), "/api/v1/project", `{"project_id":"proj-x"}`); w.Code != http.StatusAccepted {
+	if w := postBind(t, mux, `{"project_id":"proj-x"}`); w.Code != http.StatusAccepted {
 		t.Fatalf("bind status = %d, want 202", w.Code)
 	}
-	rec.wait(t)
 
 	waitFor(t, func() bool {
-		pid, _ := srv.boundProject()
-		return pid == ""
-	}, "binding released after bootstrap failure")
+		_, state, _ := srv.bindingState()
+		return state == "failed"
+	}, "bootstrap to fail terminally")
 
+	if got := rec.calls.Load(); got != int32(bootstrapAttempts) {
+		t.Errorf("bootstrap calls = %d, want %d (every attempt should be tried)", got, bootstrapAttempts)
+	}
+	if pid, _ := srv.boundProject(); pid != "proj-x" {
+		t.Errorf("project reservation = %q, want it retained as proj-x", pid)
+	}
 	if srv.workspaceReady() {
 		t.Error("workspace must not report ready after a failed bootstrap")
 	}
 	if got := rec.syncStarted.Load(); got != 0 {
 		t.Errorf("periodic sync starts = %d, want 0 after a failed bootstrap", got)
+	}
+
+	// The failure is terminal and must be advertised as such: /api/v1/status
+	// carries bootstrap_error, and workspace endpoints answer 503 *without*
+	// Retry-After so clients surface the error instead of polling forever.
+	var status map[string]any
+	if err := json.Unmarshal(get(t, mux, "/api/v1/status").Body.Bytes(), &status); err != nil {
+		t.Fatalf("failed to decode status: %v", err)
+	}
+	if status["status"] != "failed" {
+		t.Errorf("status = %v, want failed", status["status"])
+	}
+	if msg, _ := status["bootstrap_error"].(string); !strings.Contains(msg, "npm install exploded") {
+		t.Errorf("bootstrap_error = %q, want it to mention the failure", msg)
+	}
+
+	w := get(t, mux, "/api/v1/files")
+	if w.Code != http.StatusServiceUnavailable {
+		t.Errorf("/api/v1/files after terminal failure: status = %d, want 503", w.Code)
+	}
+	if got := w.Header().Get("Retry-After"); got != "" {
+		t.Errorf("Retry-After = %q, want it omitted so clients stop polling", got)
+	}
+}
+
+// TestRebindRetriesAfterTerminalFailure asserts re-issuing the bind for the same
+// project is the recovery path once bootstrap has failed terminally, and that a
+// retry can succeed. This is what stops a failed bootstrap from holding a warm
+// pool member hostage with no way back.
+func TestRebindRetriesAfterTerminalFailure(t *testing.T) {
+	var fail atomic.Bool
+	fail.Store(true)
+	srv, rec := testServer(t, func(ctx context.Context, projectID string) (*bootstrapResult, error) {
+		if fail.Load() {
+			return nil, fmt.Errorf("s3 download failed")
+		}
+		return &bootstrapResult{}, nil
+	})
+	srv.retryDelay = time.Millisecond
+	mux := srv.routes()
+
+	postBind(t, mux, `{"project_id":"proj-r"}`)
+	waitFor(t, func() bool {
+		_, state, _ := srv.bindingState()
+		return state == "failed"
+	}, "bootstrap to fail terminally")
+
+	// A bind for a *different* project is still refused: the volume belongs to
+	// proj-r and must not be handed over half-built.
+	if w := postBind(t, mux, `{"project_id":"proj-other"}`); w.Code != http.StatusConflict {
+		t.Fatalf("conflicting bind after failure: status = %d, want 409", w.Code)
+	}
+
+	fail.Store(false)
+	if w := postBind(t, mux, `{"project_id":"proj-r"}`); w.Code != http.StatusAccepted {
+		t.Fatalf("retry bind status = %d, want 202. Body: %s", w.Code, w.Body.String())
+	}
+
+	waitFor(t, srv.workspaceReady, "workspace ready after retried bootstrap")
+	if _, state, bootstrapErr := srv.bindingState(); state != "ready" || bootstrapErr != "" {
+		t.Errorf("after recovery: state = %q, bootstrapErr = %q", state, bootstrapErr)
+	}
+	if got := rec.syncStarted.Load(); got != 1 {
+		t.Errorf("periodic sync starts = %d, want 1", got)
+	}
+}
+
+// TestRebindWhileBootstrappingDoesNotRace asserts a repeat bind arriving while
+// the first bootstrap is still running is an idempotent no-op, not a second
+// bootstrap racing the first over the same workspace directory.
+func TestRebindWhileBootstrappingDoesNotRace(t *testing.T) {
+	release := make(chan struct{})
+	srv, rec := testServer(t, func(ctx context.Context, projectID string) (*bootstrapResult, error) {
+		<-release
+		return &bootstrapResult{}, nil
+	})
+	mux := srv.routes()
+
+	if w := postBind(t, mux, `{"project_id":"proj-slow"}`); w.Code != http.StatusAccepted {
+		t.Fatalf("first bind status = %d, want 202", w.Code)
+	}
+
+	waitFor(t, func() bool { return rec.calls.Load() == 1 }, "the first bootstrap to start")
+
+	// Hammer the endpoint while bootstrap is blocked.
+	for i := 0; i < 5; i++ {
+		if w := postBind(t, mux, `{"project_id":"proj-slow"}`); w.Code != http.StatusOK {
+			t.Fatalf("repeat bind while bootstrapping: status = %d, want 200", w.Code)
+		}
+	}
+	if got := rec.calls.Load(); got != 1 {
+		t.Fatalf("bootstrap calls = %d, want 1 while the first is still in flight", got)
+	}
+
+	close(release)
+	rec.wait(t)
+	waitFor(t, srv.workspaceReady, "workspace ready")
+	if got := rec.calls.Load(); got != 1 {
+		t.Errorf("bootstrap calls = %d, want 1 in total", got)
+	}
+}
+
+// TestConcurrentBindsElectOneWinner asserts that when several binds land at once
+// exactly one is accepted. A sandbox serves one workspace on one volume, so a
+// race must not end with two projects believing they own it.
+func TestConcurrentBindsElectOneWinner(t *testing.T) {
+	release := make(chan struct{})
+	srv, rec := testServer(t, func(ctx context.Context, projectID string) (*bootstrapResult, error) {
+		<-release
+		return &bootstrapResult{}, nil
+	})
+	mux := srv.routes()
+
+	const n = 8
+	var accepted, conflicted atomic.Int32
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			w := postBind(t, mux, fmt.Sprintf(`{"project_id":"proj-%d"}`, i))
+			switch w.Code {
+			case http.StatusAccepted:
+				accepted.Add(1)
+			case http.StatusConflict:
+				conflicted.Add(1)
+			default:
+				t.Errorf("bind status = %d, want 202 or 409", w.Code)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	if got := accepted.Load(); got != 1 {
+		t.Errorf("accepted binds = %d, want exactly 1", got)
+	}
+	if got := conflicted.Load(); got != n-1 {
+		t.Errorf("conflicting binds = %d, want %d", got, n-1)
+	}
+	if got := rec.calls.Load(); got != 1 {
+		t.Errorf("bootstrap calls = %d, want 1", got)
+	}
+
+	close(release)
+	rec.wait(t)
+	waitFor(t, srv.workspaceReady, "workspace ready")
+}
+
+// TestShutdownDuringBootstrapAbandonsRetries asserts cancelling the bootstrap
+// context stops the retry loop instead of blocking shutdown for the full backoff.
+func TestShutdownDuringBootstrapAbandonsRetries(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	wsServer := ws.NewServer()
+	rec := &bootstrapRecorder{done: make(chan string, 8)}
+	entered := make(chan struct{}, 1)
+	srv := newAgentServer(
+		ctx,
+		testBindSecret,
+		wsServer,
+		agent.NewRegistry(t.TempDir(), wsServer),
+		func(projectID string) (llm.Provider, error) { return stubProvider{}, nil },
+		func(ctx context.Context, projectID string) (*bootstrapResult, error) {
+			rec.calls.Add(1)
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+		func(projectID string) func() { return func() {} },
+	)
+	// A long backoff: if shutdown did not short-circuit the retry loop, Shutdown
+	// would block on it and the test would time out.
+	srv.retryDelay = time.Hour
+
+	if w := postBind(t, srv.routes(), `{"project_id":"proj-s"}`); w.Code != http.StatusAccepted {
+		t.Fatalf("bind status = %d, want 202", w.Code)
+	}
+	<-entered
+
+	cancel()
+	done := make(chan struct{})
+	go func() {
+		srv.Shutdown()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Shutdown blocked on an in-flight bootstrap retry")
+	}
+
+	if got := rec.calls.Load(); got != 1 {
+		t.Errorf("bootstrap calls = %d, want 1 (shutdown must not start a retry)", got)
+	}
+	if srv.workspaceReady() {
+		t.Error("workspace must not report ready after a cancelled bootstrap")
+	}
+}
+
+// TestBindRequiresValidSignature is the regression guard for the impersonation
+// hole: POST /api/v1/project is reachable through the public, unauthenticated
+// Sandbox Router, and binding decides whose S3 workspace this sandbox downloads
+// and then serves over its equally unauthenticated file API. Reachability alone
+// must never be enough.
+func TestBindRequiresValidSignature(t *testing.T) {
+	body := `{"project_id":"victim-project"}`
+
+	tests := []struct {
+		name       string
+		secret     string // the secret used to sign; "" means send no signature
+		at         time.Time
+		wantStatus int
+	}{
+		{"unsigned request", "", time.Now(), http.StatusUnauthorized},
+		{"signed with the wrong secret", "attacker-secret", time.Now(), http.StatusUnauthorized},
+		{"replayed outside the skew window", testBindSecret, time.Now().Add(-2 * bindauth.MaxSkew), http.StatusUnauthorized},
+		{"timestamp too far in the future", testBindSecret, time.Now().Add(2 * bindauth.MaxSkew), http.StatusUnauthorized},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, rec := testServer(t, nil)
+			w := postSignedBind(t, srv.routes(), body, tc.secret, tc.at)
+			if w.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d. Body: %s", w.Code, tc.wantStatus, w.Body.String())
+			}
+			if pid, _ := srv.boundProject(); pid != "" {
+				t.Errorf("unauthenticated bind bound the sandbox to %q", pid)
+			}
+			if got := rec.calls.Load(); got != 0 {
+				t.Errorf("bootstrap calls = %d, want 0 for a rejected bind", got)
+			}
+		})
+	}
+
+	t.Run("signature must cover the body", func(t *testing.T) {
+		srv, rec := testServer(t, nil)
+		// Sign one project ID, then swap the payload for another: an attacker who
+		// captured a legitimate bind must not be able to retarget it.
+		signed := `{"project_id":"proj-legit"}`
+		ts, sig, err := bindauth.NewSigner(testBindSecret).Sign([]byte(signed), time.Now())
+		if err != nil {
+			t.Fatalf("Sign: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/project", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(bindauth.TimestampHeader, ts)
+		req.Header.Set(bindauth.SignatureHeader, sig)
+		w := httptest.NewRecorder()
+		srv.routes().ServeHTTP(w, req)
+
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("tampered body: status = %d, want 401", w.Code)
+		}
+		if pid, _ := srv.boundProject(); pid != "" {
+			t.Errorf("tampered bind bound the sandbox to %q", pid)
+		}
+		if got := rec.calls.Load(); got != 0 {
+			t.Errorf("bootstrap calls = %d, want 0", got)
+		}
+	})
+}
+
+// TestBindFailsClosedWithoutSecret asserts a sandbox deployed without the shared
+// secret rejects every bind rather than degrading to "no authentication". A
+// missing SANDBOX_BIND_SECRET must not silently reopen the impersonation hole.
+func TestBindFailsClosedWithoutSecret(t *testing.T) {
+	srv, rec := testServerWithSecret(t, "", nil)
+	mux := srv.routes()
+
+	// Even a correctly-signed request cannot get in, because there is nothing to
+	// verify it against.
+	for _, secret := range []string{"", testBindSecret} {
+		w := postSignedBind(t, mux, `{"project_id":"proj-1"}`, secret, time.Now())
+		if w.Code != http.StatusServiceUnavailable {
+			t.Fatalf("bind with secret %q: status = %d, want 503. Body: %s", secret, w.Code, w.Body.String())
+		}
+	}
+	if pid, _ := srv.boundProject(); pid != "" {
+		t.Errorf("unconfigured sandbox bound to %q", pid)
+	}
+	if got := rec.calls.Load(); got != 0 {
+		t.Errorf("bootstrap calls = %d, want 0", got)
+	}
+
+	// Process health is unaffected: the pod still becomes Ready and stays
+	// adoptable, it just cannot be bound.
+	if w := get(t, mux, "/readyz"); w.Code != http.StatusOK {
+		t.Errorf("/readyz without a bind secret: status = %d, want 200", w.Code)
 	}
 }
 
@@ -228,7 +550,7 @@ func TestProcessHealthIgnoresBinding(t *testing.T) {
 		t.Fatalf("/workspacez while unbound: status = %d, want 503", w.Code)
 	}
 
-	postJSON(t, mux, "/api/v1/project", `{"project_id":"proj-1"}`)
+	postBind(t, mux, `{"project_id":"proj-1"}`)
 	rec.wait(t)
 	waitFor(t, srv.workspaceReady, "workspace ready")
 
@@ -237,8 +559,10 @@ func TestProcessHealthIgnoresBinding(t *testing.T) {
 	}
 }
 
-// TestWorkspaceEndpointsUnavailableUntilBootstrapped asserts the router/preview
-// path cannot serve a half-bootstrapped workspace even though the pod is Ready.
+// TestWorkspaceEndpointsUnavailableUntilBootstrapped asserts the agent API on
+// port 5000 refuses to serve a half-bootstrapped workspace even though the pod is
+// Ready. This covers only the endpoints this process handles; the preview on port
+// 3000 is Vite's own listener and is not gated here.
 func TestWorkspaceEndpointsUnavailableUntilBootstrapped(t *testing.T) {
 	release := make(chan struct{})
 	srv, rec := testServer(t, func(ctx context.Context, projectID string) (*bootstrapResult, error) {
@@ -270,7 +594,7 @@ func TestWorkspaceEndpointsUnavailableUntilBootstrapped(t *testing.T) {
 		}
 	}
 
-	postJSON(t, mux, "/api/v1/project", `{"project_id":"proj-1"}`)
+	postBind(t, mux, `{"project_id":"proj-1"}`)
 
 	// Bound but still bootstrapping: still 503.
 	if w := get(t, mux, "/api/v1/files"); w.Code != http.StatusServiceUnavailable {
@@ -300,7 +624,7 @@ func TestStatusReportsBindingState(t *testing.T) {
 		t.Errorf("unbound status body = %v", body)
 	}
 
-	postJSON(t, mux, "/api/v1/project", `{"project_id":"proj-9"}`)
+	postBind(t, mux, `{"project_id":"proj-9"}`)
 	rec.wait(t)
 	waitFor(t, srv.workspaceReady, "workspace ready")
 
@@ -319,7 +643,7 @@ func TestStatusReportsBindingState(t *testing.T) {
 func TestShutdownStopsSyncAndReportsBackup(t *testing.T) {
 	t.Run("bound sandbox is backed up", func(t *testing.T) {
 		srv, rec := testServer(t, nil)
-		postJSON(t, srv.routes(), "/api/v1/project", `{"project_id":"proj-7"}`)
+		postBind(t, srv.routes(), `{"project_id":"proj-7"}`)
 		rec.wait(t)
 		waitFor(t, srv.workspaceReady, "workspace ready")
 
@@ -364,9 +688,13 @@ func TestBindFromProjectIDEnv(t *testing.T) {
 
 // TestWriteWorkspaceReadiness covers the workspace-readiness gate behind /workspacez.
 // Pod-level readiness (/healthz, /readyz) deliberately ignores this signal so a
-// warm, unbound sandbox can still become Ready and be adopted by a claim; this
-// gate is what keeps the Sandbox Router from forwarding preview traffic to a
-// workspace whose Vite dev server is not listening yet.
+// warm, unbound sandbox can still become Ready and be adopted by a claim.
+//
+// /workspacez is advisory, not enforcing: preview traffic is proxied straight to
+// port 3000 and never consults it, so this endpoint does not and cannot stop the
+// Sandbox Router forwarding a request to a sandbox whose Vite dev server is not
+// listening yet (that request gets a 502). It is the signal clients poll on
+// before showing the preview.
 func TestWriteWorkspaceReadiness(t *testing.T) {
 	tests := []struct {
 		name           string
@@ -412,6 +740,33 @@ func postJSON(t *testing.T, h http.Handler, path, body string) *httptest.Respons
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	return w
+}
+
+// postBind posts a bind request signed with testBindSecret, the way the primary
+// backend does. Bind is the one endpoint that authenticates its caller, so the
+// unsigned postJSON helper cannot be used for it.
+func postBind(t *testing.T, h http.Handler, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	return postSignedBind(t, h, body, testBindSecret, time.Now())
+}
+
+// postSignedBind posts a bind signed with an arbitrary secret at an arbitrary
+// time, so tests can forge, stale-date and omit signatures.
+func postSignedBind(t *testing.T, h http.Handler, body, secret string, at time.Time) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/project", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	if secret != "" {
+		ts, sig, err := bindauth.NewSigner(secret).Sign([]byte(body), at)
+		if err != nil {
+			t.Fatalf("failed to sign test bind request: %v", err)
+		}
+		req.Header.Set(bindauth.TimestampHeader, ts)
+		req.Header.Set(bindauth.SignatureHeader, sig)
+	}
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	return w

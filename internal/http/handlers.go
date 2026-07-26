@@ -10,11 +10,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/mmjsmohit/amiable/internal/auth"
+	"github.com/mmjsmohit/amiable/internal/bindauth"
 	"github.com/mmjsmohit/amiable/internal/config"
 	"github.com/mmjsmohit/amiable/internal/database"
 	sqlcgen "github.com/mmjsmohit/amiable/internal/database/sqlc"
 	"github.com/mmjsmohit/amiable/internal/s3"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
@@ -71,6 +74,20 @@ type Handlers struct {
 	// bindClient issues the project-bind call to a claimed sandbox through the
 	// Sandbox Router. Tests override it.
 	bindClient *http.Client
+
+	// bindSigner signs project-bind requests so the sandbox can authenticate
+	// them. The Sandbox Router is a public, unauthenticated proxy, so an
+	// unsigned bind would let anyone who guesses a warm sandbox name point it at
+	// another user's project.
+	bindSigner *bindauth.Signer
+
+	// now is the clock used for claim names and session timestamps. Tests
+	// override it; nil means time.Now.
+	now func() time.Time
+
+	// cleanupWG tracks in-flight orphaned-claim deletions, which run detached
+	// from the request that triggered them (see releaseClaim).
+	cleanupWG sync.WaitGroup
 }
 
 func NewHandlers(
@@ -87,6 +104,7 @@ func NewHandlers(
 		s3Client:   s3Client,
 		sessions:   make(map[string]*Session),
 		bindClient: &http.Client{Timeout: bindTimeout},
+		bindSigner: bindauth.NewSigner(cfg.SandboxBindSecret),
 	}
 	// A nil SDK client means sandbox provisioning is disabled (local mode), so
 	// leave the interface nil rather than wrapping a typed nil.
@@ -279,15 +297,41 @@ func (h *Handlers) CreateSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	userID, err := auth.GetUserIDFromContext(r.Context())
+	if err != nil {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
 	var req struct {
 		ProjectID string `json:"project_id"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req) // ignore error for backwards compatibility
+	// A malformed or project-less body used to fall back to "default-project".
+	// That silently pointed every such session at one shared S3 key, so the last
+	// sandbox to shut down clobbered the others' workspaces. Reject instead.
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if req.ProjectID == "" {
+		writeJSONError(w, http.StatusBadRequest, "project_id is required")
+		return
+	}
 
 	ctx := r.Context()
 	projectID := req.ProjectID
-	if projectID == "" {
-		projectID = "default-project"
+
+	// The project ID decides which workspace the sandbox rehydrates from S3, so
+	// it has to be one this user owns — otherwise any authenticated user could
+	// name somebody else's project and get a sandbox serving their files.
+	project, err := h.store.Queries.FindProjectByID(ctx, projectID)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "project not found")
+		return
+	}
+	if project.UserID != userID {
+		writeJSONError(w, http.StatusForbidden, "forbidden")
+		return
 	}
 
 	session, err := h.provisionSession(ctx, projectID)
@@ -433,8 +477,7 @@ func (h *Handlers) provisionSession(ctx context.Context, projectID string) (*Ses
 	sandboxName, err := h.attacher.AttachSandbox(ctx, claimName, h.config.Namespace)
 	if err != nil {
 		slog.Error("failed to get sandbox handle, cleaning up orphaned claim", "claim", claimName, "error", err)
-		// Best-effort cleanup: delete the orphaned claim so it doesn't leak.
-		_ = h.attacher.DeleteClaim(ctx, claimName, h.config.Namespace)
+		h.releaseClaim(claimName, "attach failed")
 		return nil, fmt.Errorf("failed to get sandbox handle: %w", err)
 	}
 
@@ -443,17 +486,17 @@ func (h *Handlers) provisionSession(ctx context.Context, projectID string) (*Ses
 			"claim", claimName, "sandbox", sandboxName, "projectId", projectID, "error", err)
 		// Same leak-avoidance contract as above: an unbound sandbox is useless,
 		// so release the claim instead of holding a warm pool member hostage.
-		_ = h.attacher.DeleteClaim(ctx, claimName, h.config.Namespace)
+		h.releaseClaim(claimName, "bind failed")
 		return nil, err
 	}
 
 	session := &Session{
-		ID:            fmt.Sprintf("sess-%d", time.Now().UnixNano()),
+		ID:            fmt.Sprintf("sess-%d", h.clock().UnixNano()),
 		ProjectID:     projectID,
 		SandboxID:     sandboxName,
 		ClaimName:     claimName,
 		Namespace:     h.config.Namespace,
-		LastHeartbeat: time.Now(),
+		LastHeartbeat: h.clock(),
 		Status:        "running",
 	}
 
@@ -462,6 +505,77 @@ func (h *Handlers) provisionSession(ctx context.Context, projectID string) (*Ses
 	h.sessionsMu.Unlock()
 
 	return session, nil
+}
+
+// claimCleanupTimeout bounds one attempt at releasing an orphaned claim.
+const claimCleanupTimeout = 20 * time.Second
+
+const (
+	// claimCleanupAttempts is how many times releasing a claim is attempted
+	// before giving up and logging loudly. A leaked claim permanently removes a
+	// member from the warm pool, so it is worth more than one try.
+	claimCleanupAttempts = 3
+
+	// claimCleanupRetryDelay is the pause between cleanup attempts.
+	claimCleanupRetryDelay = 2 * time.Second
+)
+
+// clock returns the current time, honouring a test override.
+func (h *Handlers) clock() time.Time {
+	if h.now != nil {
+		return h.now()
+	}
+	return time.Now()
+}
+
+// releaseClaim deletes a claim that could not be turned into a usable session.
+//
+// It deliberately does NOT use the request context. The common reason a bind or
+// attach fails is that the caller's context was cancelled (client disconnect or
+// request timeout), and reusing it would make the delete fail instantly —
+// leaking the claim and taking a warm pool member out of circulation until
+// somebody cleans it up by hand. Cleanup therefore runs on a detached context
+// with its own budget, asynchronously so the failing request still returns
+// promptly, and retries before giving up.
+func (h *Handlers) releaseClaim(claimName, reason string) {
+	if h.attacher == nil || claimName == "" {
+		return
+	}
+	namespace := h.config.Namespace
+
+	h.cleanupWG.Add(1)
+	go func() {
+		defer h.cleanupWG.Done()
+
+		for attempt := 1; attempt <= claimCleanupAttempts; attempt++ {
+			if attempt > 1 {
+				time.Sleep(claimCleanupRetryDelay)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), claimCleanupTimeout)
+			err := h.attacher.DeleteClaim(ctx, claimName, namespace)
+			cancel()
+
+			if err == nil {
+				slog.Info("released orphaned SandboxClaim", "claim", claimName, "reason", reason, "attempt", attempt)
+				return
+			}
+			slog.Error("failed to release orphaned SandboxClaim",
+				"claim", claimName, "reason", reason, "attempt", attempt, "error", err)
+		}
+
+		// Out of attempts. Log at error level with everything an operator needs
+		// to delete it manually; the claim is still holding a warm pool member.
+		slog.Error("giving up on releasing orphaned SandboxClaim, warm pool member is held until it is deleted manually",
+			"claim", claimName, "namespace", namespace, "reason", reason)
+	}()
+}
+
+// WaitForClaimCleanup blocks until every in-flight orphaned-claim cleanup has
+// finished. Tests use it to assert cleanup happened; production uses it during
+// shutdown so a delete is not abandoned mid-flight.
+func (h *Handlers) WaitForClaimCleanup() {
+	h.cleanupWG.Wait()
 }
 
 // claimSandbox creates a bare SandboxClaim against the warm pool.
@@ -473,15 +587,22 @@ func (h *Handlers) provisionSession(ctx context.Context, projectID string) (*Ses
 // the warm pool dead code and every project creation depend on a new block
 // storage volume being available. The project ID is therefore delivered to the
 // adopted sandbox afterwards, over HTTP (see bindProjectToSandbox).
+//
+// The name is generated client-side rather than with GenerateName. If the API
+// server accepts the create but the response is lost (timeout, connection
+// reset), GenerateName leaves the claim existing under a name this process never
+// learned, so it can never be deleted — a permanently leaked warm pool member.
+// Knowing the name up front means an ambiguous failure can still be cleaned up.
 func (h *Handlers) claimSandbox(ctx context.Context) (string, error) {
 	if h.k8sClient == nil {
 		return "", fmt.Errorf("k8sClient is not initialized")
 	}
 
+	claimName := fmt.Sprintf("sandbox-claim-%s", uuid.NewString())
 	claim := &extensionsv1beta1.SandboxClaim{
 		ObjectMeta: metav1.ObjectMeta{
-			GenerateName: "sandbox-claim-",
-			Namespace:    h.config.Namespace,
+			Name:      claimName,
+			Namespace: h.config.Namespace,
 		},
 		Spec: extensionsv1beta1.SandboxClaimSpec{
 			WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{
@@ -491,11 +612,34 @@ func (h *Handlers) claimSandbox(ctx context.Context) (string, error) {
 	}
 
 	if err := h.k8sClient.Create(ctx, claim); err != nil {
+		// The create may still have been applied. AlreadyExists proves it was
+		// (and is not our doing, since the name is a fresh UUID); anything else
+		// is ambiguous. Either way the name is known, so release it rather than
+		// let it linger.
+		if apierrors.IsAlreadyExists(err) || !isDefinitelyNotCreated(err) {
+			slog.Warn("SandboxClaim create failed ambiguously, scheduling cleanup for the known name",
+				"claim", claimName, "error", err)
+			h.releaseClaim(claimName, "ambiguous create")
+		}
 		return "", fmt.Errorf("failed to create SandboxClaim: %w", err)
 	}
 
 	slog.Info("SandboxClaim created for warm pool adoption", "claim", claim.Name)
 	return claim.Name, nil
+}
+
+// isDefinitelyNotCreated reports whether an error proves the API server rejected
+// the object outright, so nothing was persisted and no cleanup is needed.
+// Anything else (timeouts, connection errors, 5xx) must be treated as "maybe
+// created".
+func isDefinitelyNotCreated(err error) bool {
+	return apierrors.IsInvalid(err) ||
+		apierrors.IsBadRequest(err) ||
+		apierrors.IsForbidden(err) ||
+		apierrors.IsUnauthorized(err) ||
+		apierrors.IsNotFound(err) ||
+		apierrors.IsMethodNotSupported(err) ||
+		apierrors.IsRequestEntityTooLargeError(err)
 }
 
 // StartHeartbeatMonitor runs a background worker to monitor heartbeats and suspend idle sandboxes

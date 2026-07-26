@@ -59,6 +59,18 @@ func main() {
 		workspaceDir = "/workspace"
 	}
 
+	// SANDBOX_BIND_SECRET is the shared secret the primary backend signs bind
+	// requests with (injected from the amiable-secrets Secret by the
+	// SandboxTemplate — deliberately NOT via SandboxClaim.Spec.Env, which would
+	// make the controller bypass warm-pool adoption). Unset means every remote
+	// bind is rejected: this endpoint sits behind the unauthenticated Sandbox
+	// Router, so failing closed is the only safe default.
+	bindSecret := os.Getenv("SANDBOX_BIND_SECRET")
+	if bindSecret == "" {
+		slog.Warn("SANDBOX_BIND_SECRET is not set; POST /api/v1/project will reject every request. " +
+			"Set it (or use PROJECT_ID for local runs) to enable project binding.")
+	}
+
 	llmProviderName := os.Getenv("LLM_PROVIDER")
 	if llmProviderName == "" {
 		llmProviderName = "proxy" // default to central proxy
@@ -119,6 +131,7 @@ func main() {
 
 	srv := newAgentServer(
 		bootstrapCtx,
+		bindSecret,
 		wsServer,
 		registry,
 		func(pid string) (llm.Provider, error) {

@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/mmjsmohit/amiable/internal/bindauth"
 )
 
 const (
@@ -60,6 +62,13 @@ func (h *Handlers) bindProjectToSandbox(ctx context.Context, sandboxName, projec
 	base := normalizeGatewayURL(h.config.GatewayURL)
 	if base == "" {
 		return fmt.Errorf("GATEWAY_URL is not configured, cannot bind project to sandbox %q", sandboxName)
+	}
+
+	// Fail closed. Binding decides which project's workspace a sandbox
+	// rehydrates from S3, and the Sandbox Router in front of it is
+	// unauthenticated, so an unsigned bind must never be sent.
+	if !h.bindSigner.Configured() {
+		return fmt.Errorf("SANDBOX_BIND_SECRET is not configured, refusing to send an unauthenticated bind to sandbox %q", sandboxName)
 	}
 
 	payload, err := json.Marshal(map[string]string{"project_id": projectID})
@@ -127,6 +136,17 @@ func (h *Handlers) doBindRequest(ctx context.Context, base, sandboxName string, 
 	req.Header.Set("X-Sandbox-ID", sandboxName)
 	req.Header.Set("X-Sandbox-Namespace", h.config.Namespace)
 	req.Header.Set("X-Sandbox-Port", sandboxAgentPort)
+
+	// Authenticate the bind. The signature is re-computed per attempt so a retry
+	// carries a fresh timestamp instead of aging out of the verifier's window.
+	// Note this cannot go in the Authorization header: the router strips that
+	// before proxying to the sandbox.
+	timestamp, signature, err := h.bindSigner.Sign(payload, time.Now())
+	if err != nil {
+		return fmt.Errorf("failed to sign bind request: %w", err)
+	}
+	req.Header.Set(bindauth.TimestampHeader, timestamp)
+	req.Header.Set(bindauth.SignatureHeader, signature)
 
 	resp, err := h.bindClient.Do(req)
 	if err != nil {

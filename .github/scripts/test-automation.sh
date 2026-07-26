@@ -61,13 +61,14 @@ secret_env=(
   LLM_API_KEY=unit-llm-secret R2_BUCKET=unit-bucket R2_REGION=unit-region
   R2_ENDPOINT=https://unit.invalid R2_ACCESS_KEY=unit-access-secret
   R2_SECRET_KEY=unit-r2-secret CLOUDFLARE_API_TOKEN=unit-cf-secret
+  SANDBOX_BIND_SECRET=unit-bind-secret
 )
 first="$mock/first.out"; first_outputs="$mock/first.outputs"
 env PATH="$mock:$PATH" MOCK_KUBE_STORE="$mock/store" RUNNER_TEMP="$mock" GITHUB_OUTPUT="$first_outputs" "${secret_env[@]}" .github/scripts/apply-secrets.sh >"$first"
 grep -q '^amiable_changed=true$' "$first_outputs"; grep -q '^cloudflare_changed=true$' "$first_outputs"
-[[ $(jq -r '.data | keys | sort | join(",")' "$mock/store/default_amiable-secrets.json") == 'llm-api-key,r2-access-key,r2-bucket,r2-endpoint,r2-region,r2-secret-key' ]]
+[[ $(jq -r '.data | keys | sort | join(",")' "$mock/store/default_amiable-secrets.json") == 'llm-api-key,r2-access-key,r2-bucket,r2-endpoint,r2-region,r2-secret-key,sandbox-bind-secret' ]]
 [[ $(jq -r '.data | keys | join(",")' "$mock/store/cert-manager_cloudflare-api-token.json") == api-token ]]
-if grep -Eq 'unit-(llm|access|r2|cf)-secret' "$first"; then printf 'Secret reconciliation leaked a test value\n' >&2; exit 1; fi
+if grep -Eq 'unit-(llm|access|r2|cf|bind)-secret' "$first"; then printf 'Secret reconciliation leaked a test value\n' >&2; exit 1; fi
 second_outputs="$mock/second.outputs"
 env PATH="$mock:$PATH" MOCK_KUBE_STORE="$mock/store" RUNNER_TEMP="$mock" GITHUB_OUTPUT="$second_outputs" "${secret_env[@]}" .github/scripts/apply-secrets.sh >/dev/null
 grep -q '^amiable_changed=false$' "$second_outputs"; grep -q '^cloudflare_changed=false$' "$second_outputs"

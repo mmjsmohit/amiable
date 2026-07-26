@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -167,6 +170,10 @@ func setupTest(t *testing.T) (*Handlers, *mockDBTX, string, http.Handler) {
 		WarmpoolName: "test-warmpool",
 		Namespace:    "test-namespace",
 		GatewayURL:   "http://localhost:8080",
+		// Binding fails closed without a shared secret, so the tests that
+		// exercise the bind path need one configured. TestBindFailsClosedWithoutSecret
+		// covers the unconfigured case explicitly.
+		SandboxBindSecret: testBindSecret,
 	}
 
 	scheme := runtime.NewScheme()
@@ -559,6 +566,147 @@ func TestCreateSession(t *testing.T) {
 	router.ServeHTTP(w, req)
 	if w.Code != http.StatusInternalServerError {
 		t.Errorf("expected status 500 when sandbox client is nil, got %d", w.Code)
+	}
+}
+
+// TestCreateSessionRequiresAProjectID is the regression guard for the
+// "default-project" fallback: a malformed or project-less body used to be
+// silently rewritten to a single shared project ID, so every such session
+// rehydrated from and backed up to the *same* S3 key and the last sandbox to shut
+// down clobbered the others' workspaces.
+func TestCreateSessionRequiresAProjectID(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{"malformed json", `{invalid`},
+		{"empty body", `{}`},
+		{"empty project id", `{"project_id":""}`},
+		{"null project id", `{"project_id":null}`},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			handlers, mockDB, token, router := setupTest(t)
+			attacher := &fakeAttacher{sandboxName: "sb-1"}
+			handlers.attacher = attacher
+
+			var lookups atomic.Int32
+			mockDB.queryRowFunc = func(ctx context.Context, sql string, args ...any) pgx.Row {
+				lookups.Add(1)
+				return mockFindProjectRow(sqlcgen.Project{}, errors.New("should not be reached"))
+			}
+
+			req := httptest.NewRequest("POST", "/api/sessions", strings.NewReader(tc.body))
+			req.Header.Set("Authorization", "Bearer "+token)
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400. Body: %s", w.Code, w.Body.String())
+			}
+			if body := w.Body.String(); strings.Contains(body, "default-project") {
+				t.Errorf("response mentions default-project: %s", body)
+			}
+			if got := lookups.Load(); got != 0 {
+				t.Errorf("project lookups = %d, want 0 for a rejected request", got)
+			}
+			if attached := attacher.attachedClaims(); len(attached) != 0 {
+				t.Errorf("a rejected request claimed sandboxes: %v", attached)
+			}
+		})
+	}
+}
+
+// TestCreateSessionEnforcesProjectOwnership asserts the project ID a caller
+// submits has to be one they own. The ID decides which workspace the sandbox
+// downloads from S3 and then serves over the sandbox's unauthenticated file API,
+// so accepting an arbitrary ID from an authenticated user would hand them
+// somebody else's files.
+func TestCreateSessionEnforcesProjectOwnership(t *testing.T) {
+	tests := []struct {
+		name       string
+		ownerID    string
+		lookupErr  error
+		wantStatus int
+	}{
+		{"project belongs to another user", "someone-else", nil, http.StatusForbidden},
+		{"project does not exist", "", errors.New("no rows"), http.StatusNotFound},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			handlers, mockDB, token, router := setupTest(t)
+			attacher := &fakeAttacher{sandboxName: "sb-1"}
+			handlers.attacher = attacher
+
+			mockDB.queryRowFunc = func(ctx context.Context, sql string, args ...any) pgx.Row {
+				return mockFindProjectRow(sqlcgen.Project{
+					ID:     "victim-project",
+					UserID: tc.ownerID,
+				}, tc.lookupErr)
+			}
+
+			req := httptest.NewRequest("POST", "/api/sessions", strings.NewReader(`{"project_id":"victim-project"}`))
+			req.Header.Set("Authorization", "Bearer "+token)
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+
+			if w.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d. Body: %s", w.Code, tc.wantStatus, w.Body.String())
+			}
+			if attached := attacher.attachedClaims(); len(attached) != 0 {
+				t.Errorf("a rejected request claimed a sandbox: %v", attached)
+			}
+			handlers.sessionsMu.RLock()
+			n := len(handlers.sessions)
+			handlers.sessionsMu.RUnlock()
+			if n != 0 {
+				t.Errorf("sessions registered = %d, want 0", n)
+			}
+		})
+	}
+}
+
+// TestCreateSessionProvisionsOwnedProject is the happy path: the caller's own
+// project is accepted, bound to the claimed sandbox and registered as a session.
+func TestCreateSessionProvisionsOwnedProject(t *testing.T) {
+	handlers, mockDB, token, router := setupTest(t)
+	bindSrv, bindRec := newBindServer(t, http.StatusAccepted)
+
+	handlers.config.GatewayURL = bindSrv.URL
+	handlers.bindClient = bindSrv.Client()
+	attacher := &fakeAttacher{sandboxName: "sb-warm-owned"}
+	handlers.attacher = attacher
+
+	// setupTest mints a token for user-123.
+	mockDB.queryRowFunc = func(ctx context.Context, sql string, args ...any) pgx.Row {
+		return mockFindProjectRow(sqlcgen.Project{ID: "proj-owned", UserID: "user-123"}, nil)
+	}
+
+	req := httptest.NewRequest("POST", "/api/sessions", strings.NewReader(`{"project_id":"proj-owned"}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201. Body: %s", w.Code, w.Body.String())
+	}
+
+	_, _, _, body := bindRec.snapshot()
+	if got := body["project_id"]; got != "proj-owned" {
+		t.Errorf("bound project_id = %q, want proj-owned", got)
+	}
+
+	handlers.sessionsMu.RLock()
+	defer handlers.sessionsMu.RUnlock()
+	if len(handlers.sessions) != 1 {
+		t.Fatalf("sessions registered = %d, want 1", len(handlers.sessions))
+	}
+	for _, s := range handlers.sessions {
+		if s.ProjectID != "proj-owned" || s.SandboxID != "sb-warm-owned" {
+			t.Errorf("unexpected session: %+v", s)
+		}
 	}
 }
 

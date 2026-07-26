@@ -41,6 +41,18 @@ export default function ProjectWorkspace() {
   } | null>(null);
   const [sandboxStatus, setSandboxStatus] = useState("Initializing sandbox...");
 
+  // Workspace readiness is a *separate* signal from having a session. A claimed
+  // sandbox is pod-Ready as soon as its agent API answers on port 5000, but its
+  // workspace (S3 rehydrate / npm install / Vite on port 3000) is bootstrapped
+  // afterwards. Mounting the preview iframe before that finishes gets a hard 502
+  // from the router that the iframe never retries, so the preview has to wait for
+  // this to become "ready".
+  //
+  // "failed" is terminal: the sandbox exhausted its bootstrap retries and
+  // published bootstrap_error, so polling forever would just hang the UI.
+  const [workspaceState, setWorkspaceState] = useState<"pending" | "ready" | "failed">("pending");
+  const [workspaceError, setWorkspaceError] = useState("");
+
   // Files state
   const [files, setFiles] = useState<FileItem[]>([]);
   const [activeFile, setActiveFile] = useState<string | null>(null);
@@ -169,6 +181,34 @@ export default function ProjectWorkspace() {
     }
   };
 
+  // fetchWorkspaceState asks the sandbox where its workspace bootstrap has got
+  // to. This is the signal the preview and the file tree wait on.
+  //
+  // /api/v1/status answers even while unbound or bootstrapping (it is the
+  // liveness target), and reports a terminal failure as status "failed" plus a
+  // bootstrap_error. Treating a terminal failure as distinct from "not yet" is
+  // the whole point: otherwise a sandbox whose bootstrap gave up is polled
+  // forever and the user just sees a spinner.
+  const fetchWorkspaceState = async (): Promise<{
+    status: "pending" | "ready" | "failed";
+    error?: string;
+  }> => {
+    if (!sandboxApiUrl) return { status: "pending" };
+    try {
+      const response = await fetch(`${sandboxApiUrl}/api/v1/status`);
+      if (!response.ok) return { status: "pending" };
+      const data = await response.json();
+      if (data.bootstrap_error || data.status === "failed") {
+        return { status: "failed", error: data.bootstrap_error };
+      }
+      return { status: data.workspace_ready ? "ready" : "pending" };
+    } catch {
+      // The router answers 502 until the sandbox's Service endpoints settle;
+      // that is "not yet", not a failure.
+      return { status: "pending" };
+    }
+  };
+
   // 2. Start heartbeat, WebSockets, and fetch files when session is ready
   useEffect(() => {
     if (!session) return;
@@ -188,22 +228,53 @@ export default function ProjectWorkspace() {
       });
     }, 30000);
 
-    // Initial files load. A claimed sandbox is Ready as soon as its agent API is
-    // listening; its workspace is bootstrapped afterwards (S3 rehydrate / npm
-    // install / Vite), during which /api/v1/files answers 503. Poll until the
-    // workspace is serviceable instead of leaving an empty file tree.
+    // A claimed sandbox is Ready as soon as its agent API is listening; its
+    // workspace is bootstrapped afterwards (S3 rehydrate / npm install / Vite),
+    // during which /api/v1/files answers 503 and nothing is listening on the
+    // preview port. Poll until the workspace is serviceable instead of leaving an
+    // empty file tree and a permanently broken preview iframe.
     let workspacePoll: ReturnType<typeof setInterval> | undefined;
-    const loadFilesWhenReady = async () => {
-      if (await fetchFiles()) return;
-      setSandboxStatus("Preparing workspace...");
-      workspacePoll = setInterval(async () => {
-        if (await fetchFiles()) {
-          if (workspacePoll) clearInterval(workspacePoll);
-          setSandboxStatus("Sandbox ready");
-        }
-      }, 5000);
+    let settled = false;
+    const settle = () => {
+      settled = true;
+      if (workspacePoll) {
+        clearInterval(workspacePoll);
+        workspacePoll = undefined;
+      }
     };
-    loadFilesWhenReady();
+
+    const pollWorkspace = async () => {
+      if (settled) return;
+      const state = await fetchWorkspaceState();
+
+      if (state.status === "failed") {
+        // Terminal: the sandbox gave up after its bootstrap retries, so no
+        // amount of further polling will help. Stop, and stop the heartbeat too
+        // — keeping a dead sandbox alive only holds a warm pool member.
+        settle();
+        clearInterval(heartbeatInterval);
+        setWorkspaceState("failed");
+        setWorkspaceError(state.error || "The sandbox failed to prepare this workspace.");
+        setSandboxStatus("Workspace setup failed");
+        return;
+      }
+
+      if (state.status === "ready") {
+        settle();
+        await fetchFiles();
+        setWorkspaceState("ready");
+        setSandboxStatus("Sandbox ready");
+        return;
+      }
+
+      setSandboxStatus("Preparing workspace...");
+    };
+
+    void pollWorkspace().then(() => {
+      if (!settled) {
+        workspacePoll = setInterval(() => void pollWorkspace(), 5000);
+      }
+    });
 
     // WebSocket connection
     const wsUrl = isLocal ? "ws://localhost:5000/api/v1/ws" : `ws://${session.sandboxId}.5000.${routerDomain}/api/v1/ws`;
@@ -225,6 +296,7 @@ export default function ProjectWorkspace() {
     };
 
     return () => {
+      settled = true;
       clearInterval(heartbeatInterval);
       if (workspacePoll) clearInterval(workspacePoll);
       if (wsRef.current) wsRef.current.close();
@@ -385,16 +457,28 @@ export default function ProjectWorkspace() {
             ← Dashboard
           </button>
           <span style={{ fontWeight: 700, fontSize: "16px" }}>{project?.title}</span>
-          <span style={{ fontSize: "12px", background: "rgba(16, 185, 129, 0.1)", border: "1px solid rgba(16, 185, 129, 0.2)", color: "#a7f3d0", padding: "2px 8px", borderRadius: "12px" }}>
-            Active Session
-          </span>
+          {workspaceState === "failed" ? (
+            <span title={workspaceError} style={{ fontSize: "12px", background: "rgba(239, 68, 68, 0.1)", border: "1px solid rgba(239, 68, 68, 0.25)", color: "#fca5a5", padding: "2px 8px", borderRadius: "12px" }}>
+              Workspace Failed
+            </span>
+          ) : workspaceState === "ready" ? (
+            <span style={{ fontSize: "12px", background: "rgba(16, 185, 129, 0.1)", border: "1px solid rgba(16, 185, 129, 0.2)", color: "#a7f3d0", padding: "2px 8px", borderRadius: "12px" }}>
+              Active Session
+            </span>
+          ) : (
+            <span style={{ fontSize: "12px", background: "rgba(234, 179, 8, 0.1)", border: "1px solid rgba(234, 179, 8, 0.25)", color: "#fde68a", padding: "2px 8px", borderRadius: "12px" }}>
+              Preparing Workspace
+            </span>
+          )}
         </div>
 
         <div style={{ display: "flex", gap: "12px" }}>
           <button className="btn-secondary" onClick={() => setShowConsole(!showConsole)}>
             {showConsole ? "Hide Terminal" : "Show Terminal"}
           </button>
-          <button className="btn-secondary" onClick={() => window.open(previewUrl, "_blank")}>
+          {/* Same gate as the iframe: opening the preview before Vite is up just
+              shows the user a 502 page. */}
+          <button className="btn-secondary" disabled={workspaceState !== "ready"} onClick={() => window.open(previewUrl, "_blank")}>
             Open Preview In New Tab
           </button>
         </div>
@@ -538,7 +622,9 @@ export default function ProjectWorkspace() {
           <div className="preview-header">
             <span style={{ fontSize: "12px", fontWeight: 600 }}>Live Preview</span>
             <div className="preview-address-bar">{previewUrl}</div>
-            <button className="btn-secondary" style={{ padding: "4px 8px", fontSize: "11px" }} onClick={() => {
+            {/* Disabled until the workspace is ready: there is nothing to reload,
+                and a request now would just 502. */}
+            <button className="btn-secondary" style={{ padding: "4px 8px", fontSize: "11px" }} disabled={workspaceState !== "ready"} onClick={() => {
               const iframe = document.getElementById("preview-iframe") as HTMLIFrameElement;
               if (iframe) iframe.src = iframe.src;
             }}>
@@ -546,15 +632,34 @@ export default function ProjectWorkspace() {
             </button>
           </div>
           <div className="preview-iframe-container">
-            {session ? (
+            {/* The iframe is mounted only once the workspace is ready. Before that
+                nothing is listening on the preview port, so the router answers
+                502 — and an iframe never retries a failed load, so an early mount
+                leaves a permanently broken preview. */}
+            {session && workspaceState === "ready" ? (
               <iframe
                 id="preview-iframe"
                 className="preview-iframe"
                 src={previewUrl}
               />
             ) : (
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "center", height: "100%", color: "var(--text-muted)", fontSize: "14px", background: "#15171e" }}>
-                Preview offline
+              <div style={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: "12px", height: "100%", padding: "24px", textAlign: "center", color: "var(--text-muted)", fontSize: "14px", background: "#15171e" }}>
+                {workspaceState === "failed" ? (
+                  <>
+                    <span style={{ color: "#fca5a5", fontWeight: 600 }}>Workspace setup failed</span>
+                    <span style={{ maxWidth: "420px", wordBreak: "break-word" }}>{workspaceError}</span>
+                    <button className="btn-secondary" onClick={() => window.location.reload()}>
+                      Retry
+                    </button>
+                  </>
+                ) : session ? (
+                  <>
+                    <div className="pulse-indicator" style={{ width: "20px", height: "20px" }} />
+                    <span>Preparing workspace, the preview will appear when it is ready...</span>
+                  </>
+                ) : (
+                  <span>Preview offline</span>
+                )}
               </div>
             )}
           </div>

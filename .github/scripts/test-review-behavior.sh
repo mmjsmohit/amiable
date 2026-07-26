@@ -204,7 +204,7 @@ if grep -- '-X PATCH' "$tmp/upsert.log" | grep -Eq 'comment|tags|settings'; then
 # invokes warm rotation when amiable-secrets changed.
 mkdir "$tmp/secret-store" "$tmp/rollback-resources"; : >"$tmp/rollback-dns.json"; : >"$tmp/rollback.log"
 cat >"$tmp/amiable-old.json" <<'EOF'
-{"apiVersion":"v1","kind":"Secret","metadata":{"name":"amiable-secrets","namespace":"default","resourceVersion":"old"},"data":{"llm-api-key":"YQ==","r2-access-key":"Yg==","r2-bucket":"Yw==","r2-endpoint":"ZA==","r2-region":"ZQ==","r2-secret-key":"Zg=="}}
+{"apiVersion":"v1","kind":"Secret","metadata":{"name":"amiable-secrets","namespace":"default","resourceVersion":"old"},"data":{"llm-api-key":"YQ==","r2-access-key":"Yg==","r2-bucket":"Yw==","r2-endpoint":"ZA==","r2-region":"ZQ==","r2-secret-key":"Zg==","sandbox-bind-secret":"aA=="}}
 EOF
 cat >"$tmp/cf-old.json" <<'EOF'
 {"apiVersion":"v1","kind":"Secret","metadata":{"name":"cloudflare-api-token","namespace":"cert-manager","resourceVersion":"old"},"data":{"api-token":"Zw=="}}

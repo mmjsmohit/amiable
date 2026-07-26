@@ -19,6 +19,14 @@ type Config struct {
 	WarmpoolName string
 	Namespace    string
 
+	// SandboxBindSecret is the shared secret used to sign project-bind requests
+	// (POST /api/v1/project) sent to a claimed sandbox. The sandbox verifies the
+	// signature with the same secret, which is what stops anyone who can reach
+	// the unauthenticated Sandbox Router from binding a warm sandbox to somebody
+	// else's project. Empty means bind requests cannot be signed, so
+	// provisioning fails closed rather than sending anonymous binds.
+	SandboxBindSecret string
+
 	// S3 / R2 Config
 	S3BucketName      string
 	S3RegionName      string
@@ -49,6 +57,11 @@ type Config struct {
 //     S3_SECRET_ACCESS_KEY), so those are still honoured as deprecated
 //     fallbacks and existing deployments keep working; the canonical name wins
 //     when both are set.
+//   - SANDBOX_BIND_SECRET is not required here, because sandbox provisioning is
+//     optional at runtime (local mode runs without a sandbox client at all).
+//     It is enforced where it matters instead: binding a project to a sandbox
+//     fails closed when the secret is unset, so an unconfigured deployment
+//     cannot fall back to sending unauthenticated bind requests.
 //   - S3/R2 credentials are read from the environment only and default to empty
 //     (the bucket is the exception, defaulting to "amiable"). They are
 //     intentionally not required here, because S3 is optional at runtime — the
@@ -62,6 +75,7 @@ func Load() (*Config, error) {
 		GatewayURL:        getSafeEnvVal("GATEWAY_URL", ""),
 		WarmpoolName:      firstSafeEnvVal("react-agent-warm-pool", "WARM_POOL_NAME", "WARMPOOL_NAME"),
 		Namespace:         getSafeEnvVal("NAMESPACE", "default"),
+		SandboxBindSecret: getSafeEnvVal("SANDBOX_BIND_SECRET", ""),
 		S3BucketName:      firstSafeEnvVal("amiable", "S3_BUCKET", "S3_BUCKET_NAME"),
 		S3RegionName:      firstSafeEnvVal("", "S3_REGION", "S3_REGION_NAME"),
 		S3AccessKeyID:     firstSafeEnvVal("", "S3_ACCESS_KEY", "S3_ACCESS_KEY_ID"),
