@@ -37,6 +37,15 @@ func (stubProvider) ChatCompletion(ctx context.Context, req llm.ChatRequest) (*l
 	return &llm.ChatResponse{}, nil
 }
 
+type conversationProvider struct {
+	req llm.ChatRequest
+}
+
+func (p *conversationProvider) ChatCompletion(_ context.Context, req llm.ChatRequest) (*llm.ChatResponse, error) {
+	p.req = req
+	return &llm.ChatResponse{Content: "AMIABLE_DEPLOY_SMOKE_OK"}, nil
+}
+
 // testServer builds an unbound agentServer whose bootstrap is a stub, and
 // returns it alongside the projects it was asked to bootstrap.
 func testServer(t *testing.T, bootstrap func(ctx context.Context, projectID string) (*bootstrapResult, error)) (*agentServer, *bootstrapRecorder) {
@@ -383,6 +392,10 @@ func TestConcurrentBindsElectOneWinner(t *testing.T) {
 	if got := conflicted.Load(); got != n-1 {
 		t.Errorf("conflicting binds = %d, want %d", got, n-1)
 	}
+	// The accepted HTTP handler schedules bootstrap asynchronously. Winning the
+	// bind does not guarantee that goroutine has reached the recorder before all
+	// request goroutines return, especially under the race detector.
+	waitFor(t, func() bool { return rec.calls.Load() == 1 }, "winning bootstrap to start")
 	if got := rec.calls.Load(); got != 1 {
 		t.Errorf("bootstrap calls = %d, want 1", got)
 	}
@@ -699,6 +712,34 @@ func TestWorkspaceEndpointsUnavailableUntilBootstrapped(t *testing.T) {
 	waitFor(t, srv.workspaceReady, "workspace ready")
 }
 
+func TestStatelessConversationUsesEndpointWithoutToolsOrHistory(t *testing.T) {
+	srv, rec := testServer(t, nil)
+	mux := srv.routes()
+	postBind(t, mux, `{"project_id":"deploy-smoke"}`)
+	rec.wait(t)
+	waitFor(t, srv.workspaceReady, "workspace ready")
+
+	provider := &conversationProvider{}
+	srv.mu.Lock()
+	srv.provider = provider
+	srv.mu.Unlock()
+
+	body := `{"prompt":"Return exactly AMIABLE_DEPLOY_SMOKE_OK and nothing else.","stateless":true}`
+	if w := postJSON(t, mux, "/api/v1/conversation", body); w.Code != http.StatusUnauthorized {
+		t.Fatalf("unsigned stateless conversation status = %d, want 401", w.Code)
+	}
+	w := postSignedConversation(t, mux, body, testBindSecret)
+	if w.Code != http.StatusOK {
+		t.Fatalf("conversation status = %d, body = %s", w.Code, w.Body.String())
+	}
+	if got := strings.TrimSpace(w.Body.String()); got != `{"response":"AMIABLE_DEPLOY_SMOKE_OK"}` {
+		t.Fatalf("conversation body = %s", got)
+	}
+	if len(provider.req.Tools) != 0 || len(provider.req.Messages) != 2 {
+		t.Fatalf("stateless provider request exposed tools/history: %#v", provider.req)
+	}
+}
+
 // TestStatusReportsBindingState asserts /api/v1/status (the liveness target)
 // answers while unbound and exposes the binding state for debugging.
 func TestStatusReportsBindingState(t *testing.T) {
@@ -941,6 +982,24 @@ func newBindRequest(body string) *http.Request {
 	req.Header.Set(bindauth.SandboxNamespaceHeader, "default")
 	req.Header.Set(bindauth.SandboxPortHeader, "5000")
 	return req
+}
+
+func postSignedConversation(t *testing.T, h http.Handler, body, secret string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/conversation", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(bindauth.SandboxIDHeader, testSandboxID)
+	req.Header.Set(bindauth.SandboxNamespaceHeader, "default")
+	req.Header.Set(bindauth.SandboxPortHeader, "5000")
+	ts, sig, err := bindauth.NewSigner(secret).Sign(bindauth.RequestFromHTTP(req), []byte(body), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set(bindauth.TimestampHeader, ts)
+	req.Header.Set(bindauth.SignatureHeader, sig)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	return w
 }
 
 func get(t *testing.T, h http.Handler, path string) *httptest.ResponseRecorder {

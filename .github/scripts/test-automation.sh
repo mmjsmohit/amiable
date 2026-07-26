@@ -26,6 +26,43 @@ if command -v kustomize >/dev/null && [[ -f deployments/k8s/base/kustomization.y
   grep -A20 'name: sandbox-router-svc' "$prod" | grep -q 'type: ClusterIP'
   [[ $(grep -c 'name: ROUTER_DOMAIN' "$prod") == 1 ]]
   grep -q 'email: platform@example.com' "$prod"
+  python3 - "$prod" <<'PY'
+import sys, yaml
+all_docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
+docs = [d for d in all_docs if d.get("kind") == "SandboxTemplate"]
+assert len(docs) == 1
+spec = docs[0]["spec"]
+assert spec["podTemplate"]["spec"]["dnsPolicy"] == "ClusterFirst"
+assert spec["podTemplate"]["metadata"]["labels"] == {"app.kubernetes.io/name": "amiable-react-agent"}
+assert spec["networkPolicyManagement"] == "Unmanaged"
+assert "networkPolicy" not in spec
+owned = [d for d in all_docs if d.get("kind") == "NetworkPolicy" and d["metadata"]["name"] == "amiable-react-agent-network-policy"]
+assert len(owned) == 1
+policy = owned[0]["spec"]
+assert len(policy["ingress"]) == 1
+router = policy["ingress"][0]["from"]
+assert len(router) == 1
+assert router[0]["namespaceSelector"]["matchLabels"] == {"kubernetes.io/metadata.name": "default"}
+assert router[0]["podSelector"]["matchLabels"] == {"app": "sandbox-router"}
+egress = policy["egress"]
+assert len(egress) == 3
+dns = next(rule for rule in egress if any(p.get("podSelector", {}).get("matchLabels") == {"k8s-app": "kube-dns"} for p in rule.get("to", [])))
+assert len(dns["to"]) == 1 and dns["to"][0]["namespaceSelector"]["matchLabels"] == {"kubernetes.io/metadata.name": "kube-system"}
+assert {p["protocol"] for p in dns["ports"]} == {"TCP", "UDP"} and {p["port"] for p in dns["ports"]} == {53}
+proxy = next(rule for rule in egress if any(p.get("podSelector", {}).get("matchLabels") == {"app": "llm-proxy"} for p in rule.get("to", [])))
+assert len(proxy["to"]) == 1 and proxy["to"][0]["namespaceSelector"]["matchLabels"] == {"kubernetes.io/metadata.name": "default"}
+assert proxy["ports"] == [{"port": 8090, "protocol": "TCP"}]
+internet = next(rule for rule in egress if any(p.get("ipBlock", {}).get("cidr") == "0.0.0.0/0" for p in rule.get("to", [])))
+v4 = next(p["ipBlock"] for p in internet["to"] if p["ipBlock"]["cidr"] == "0.0.0.0/0")
+v6 = next(p["ipBlock"] for p in internet["to"] if p["ipBlock"]["cidr"] == "::/0")
+assert set(v4["except"]) == {"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"}
+assert set(v6["except"]) == {"fc00::/7", "fe80::/10"}
+assert internet["ports"] == [{"port": 80, "protocol": "TCP"}, {"port": 443, "protocol": "TCP"}]
+owned_spec = owned[0]["spec"]
+assert owned_spec["podSelector"]["matchLabels"] == {"app.kubernetes.io/name": "amiable-react-agent"}
+assert owned_spec["policyTypes"] == ["Ingress", "Egress"]
+assert "172.105.57.145/32" not in open(sys.argv[1]).read()
+PY
   # shellcheck disable=SC2016
   if grep -Fq '${' "$prod"; then printf 'production render contains an unresolved substitution\n' >&2; exit 1; fi
   if grep -Eq 'imagePullSecrets:|:latest(["[:space:]]|$)' "$base" "$prod"; then printf 'render contains a forbidden mutable/pull-secret field\n' >&2; exit 1; fi

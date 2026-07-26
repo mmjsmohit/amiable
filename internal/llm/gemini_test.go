@@ -180,7 +180,7 @@ func TestGeminiReturnsToolCall(t *testing.T) {
 					Content: geminiContent{
 						Role: "model",
 						Parts: []geminiPart{
-							{FunctionCall: &geminiFunctionCall{
+							{ThoughtSignature: "signed-thought-1", FunctionCall: &geminiFunctionCall{
 								Name: "read_file",
 								Args: map[string]interface{}{"path": "src/App.tsx"},
 							}},
@@ -207,6 +207,59 @@ func TestGeminiReturnsToolCall(t *testing.T) {
 	if !strings.Contains(resp.ToolCalls[0].Function.Arguments, "src/App.tsx") {
 		t.Errorf("Function.Arguments = %q, want it to contain the path", resp.ToolCalls[0].Function.Arguments)
 	}
+	if resp.ToolCalls[0].ThoughtSignature != "signed-thought-1" {
+		t.Fatalf("ThoughtSignature = %q", resp.ToolCalls[0].ThoughtSignature)
+	}
+}
+
+func TestGeminiReplaysThoughtSignatureAcrossFunctionTurn(t *testing.T) {
+	const signature = "exact-gemini-3.5-thought-signature"
+	requests := 0
+	withFakeGeminiServer(t, func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		req, err := decodeGeminiRequest(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if requests == 1 {
+			json.NewEncoder(w).Encode(geminiResponse{Candidates: []geminiCandidate{{Content: geminiContent{Role: "model", Parts: []geminiPart{{ThoughtSignature: signature, FunctionCall: &geminiFunctionCall{Name: "read_file", Args: map[string]interface{}{"path": "a.txt"}}}}}}}})
+			return
+		}
+		if len(req.Contents) != 3 {
+			t.Fatalf("second request contents = %#v", req.Contents)
+		}
+		part := req.Contents[1].Parts[0]
+		if part.ThoughtSignature != signature || part.FunctionCall == nil || part.FunctionCall.Name != "read_file" {
+			t.Fatalf("replayed function part = %#v", part)
+		}
+		json.NewEncoder(w).Encode(geminiResponse{Candidates: []geminiCandidate{{Content: geminiContent{Role: "model", Parts: []geminiPart{{Text: "done"}}}}}})
+	})
+
+	p := NewGeminiProvider("test-key", "gemini-3.5-flash")
+	first, err := p.ChatCompletion(context.Background(), ChatRequest{Messages: []Message{{Role: "user", Content: "read it"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.ToolCalls) != 1 || first.ToolCalls[0].ThoughtSignature != signature {
+		t.Fatalf("first response = %#v", first)
+	}
+	encoded, err := json.Marshal(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var proxied ChatResponse
+	if err := json.Unmarshal(encoded, &proxied); err != nil {
+		t.Fatal(err)
+	}
+	_, err = p.ChatCompletion(context.Background(), ChatRequest{Messages: []Message{
+		{Role: "user", Content: "read it"},
+		{Role: "assistant", ToolCalls: proxied.ToolCalls},
+		{Role: "tool", ToolCallID: "read_file", Content: `{"content":"hello"}`},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestGeminiHandlesErrorStatus(t *testing.T) {
@@ -232,8 +285,8 @@ func TestGeminiHandlesErrorStatus(t *testing.T) {
 
 func TestGeminiDefaultsModelWhenEmpty(t *testing.T) {
 	p := NewGeminiProvider("test-key", "")
-	if p.model != "gemini-2.5-flash" {
-		t.Errorf("model = %q, want default %q", p.model, "gemini-2.5-flash")
+	if p.model != "gemini-3.5-flash" {
+		t.Errorf("model = %q, want default %q", p.model, "gemini-3.5-flash")
 	}
 }
 

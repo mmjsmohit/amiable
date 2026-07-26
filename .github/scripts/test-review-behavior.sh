@@ -84,8 +84,8 @@ owner='[{"uid":"pool-uid","kind":"SandboxWarmPool","name":"react-agent-warm-pool
 sandbox(){ printf '{"metadata":{"name":"%s","ownerReferences":%s},"status":{"podName":"pod-%s"}}\n' "$1" "$2" "$1"; }
 if [[ "$1 $2" == 'get sandboxwarmpool' ]]; then echo '{"metadata":{"uid":"pool-uid"}}'; exit; fi
 if [[ "$1 $2" == 'get sandboxes' ]]; then
-  if grep -q 'delete sandbox stale-a' "$d/log"; then echo "{\"items\":[$(sandbox expected-new "$owner"),$(sandbox replacement-new "$owner")]}"
-  else echo "{\"items\":[$(sandbox stale-a "$owner"),$(sandbox expected-new "$owner")]}"; fi; exit
+  if grep -q 'delete sandbox stale-a' "$d/log"; then echo "{\"items\":[$(sandbox expected-new "$owner"),$(sandbox replacement-new "$owner"),$(sandbox safety-ready "$owner")]}"
+  else echo "{\"items\":[$(sandbox stale-a "$owner"),$(sandbox expected-new "$owner"),$(sandbox safety-ready "$owner")]}"; fi; exit
 fi
 if [[ "$1 $2" == 'get sandbox' ]]; then
   n=$3
@@ -103,35 +103,99 @@ if [[ "$1 $2" == 'delete sandbox' ]]; then exit; fi
 exit 2
 EOF
 chmod +x "$tmp/rotation/kubectl"; out="$tmp/rotation/out"
-PATH="$tmp/rotation:$PATH" MOCK_ROTATION="$tmp/rotation" GITHUB_OUTPUT="$out" EXPECTED_WARM_REPLICAS=1 ROTATION_SLEEP_SECONDS=0 ROTATION_TIMEOUT_SECONDS=20 REACT_AGENT_RUNNER_REF=ghcr.io/mmjsmohit/react-agent-runner@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc REACT_AGENT_RUNNER_CHILD_DIGEST=sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee .github/scripts/rotate-warm-sandboxes.sh >/dev/null
+PATH="$tmp/rotation:$PATH" MOCK_ROTATION="$tmp/rotation" GITHUB_OUTPUT="$out" EXPECTED_WARM_REPLICAS=2 ROTATION_SLEEP_SECONDS=0 ROTATION_TIMEOUT_SECONDS=20 REACT_AGENT_RUNNER_REF=ghcr.io/mmjsmohit/react-agent-runner@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc REACT_AGENT_RUNNER_CHILD_DIGEST=sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee .github/scripts/rotate-warm-sandboxes.sh >/dev/null
 grep -q '^removed=stale-a$' "$out"; grep -q '^replacements=replacement-new$' "$out"
 if grep -q 'delete sandbox expected-new' "$tmp/rotation/log"; then exit 1; fi
+
+# The final pre-delete guard counts actual Ready Pods without trusting template
+# classification. It must retain the sole Ready member until another unclaimed
+# pool member is Ready, then permit one-at-a-time replacement.
+mkdir "$tmp/ready-floor"; : >"$tmp/ready-floor/log"; echo 0 >"$tmp/ready-floor/standby_reads"
+cat >"$tmp/ready-floor/kubectl" <<'EOF'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+d=${MOCK_READY_FLOOR:?}; echo "$*" >>"$d/log"; owner='[{"uid":"pool-uid","kind":"SandboxWarmPool","name":"react-agent-warm-pool"}]'
+sandbox(){ printf '{"metadata":{"name":"%s","ownerReferences":%s},"status":{"podName":"pod-%s"}}\n' "$1" "$owner" "$1"; }
+if [[ "$1 $2" == 'get sandboxwarmpool' ]]; then echo '{"metadata":{"uid":"pool-uid"}}'; exit; fi
+if [[ "$1 $2" == 'get sandboxes' ]]; then if grep -q 'delete sandbox sole-ready' "$d/log"; then echo "{\"items\":[$(sandbox replacement),$(sandbox standby)]}"; else echo "{\"items\":[$(sandbox sole-ready),$(sandbox standby)]}"; fi; exit; fi
+if [[ "$1 $2" == 'get sandbox' ]]; then sandbox "$3"; exit; fi
+if [[ "$1 $2" == 'get pod' ]]; then
+  ready=True; image=$REACT_AGENT_RUNNER_REF; id=$REACT_AGENT_RUNNER_CHILD_DIGEST
+  if [[ "$3" == pod-sole-ready ]]; then image=ghcr.io/mmjsmohit/react-agent-runner@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd; id=sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+  elif [[ "$3" == pod-standby ]]; then reads=$(cat "$d/standby_reads"); echo $((reads+1)) >"$d/standby_reads"; if (( reads < 2 )); then ready=False; id=''; else echo standby-ready >>"$d/log"; fi
+  fi
+  printf '{"spec":{"containers":[{"name":"react-agent","image":"%s","env":[{"valueFrom":{"secretKeyRef":{"name":"amiable-secrets"}}}]}]},"status":{"conditions":[{"type":"Ready","status":"%s"}],"containerStatuses":[{"name":"react-agent","imageID":"registry@%s"}]}}\n' "$image" "$ready" "$id"; exit
+fi
+if [[ "$1 $2" == 'get pods' ]]; then echo '{"items":[]}'; exit; fi
+if [[ "$1 $2" == 'delete sandbox' ]]; then exit; fi
+exit 2
+EOF
+chmod +x "$tmp/ready-floor/kubectl"; ready_floor_out="$tmp/ready-floor/out"
+PATH="$tmp/ready-floor:$PATH" MOCK_READY_FLOOR="$tmp/ready-floor" GITHUB_OUTPUT="$ready_floor_out" EXPECTED_WARM_REPLICAS=2 ROTATION_SLEEP_SECONDS=0 ROTATION_TIMEOUT_SECONDS=20 REACT_AGENT_RUNNER_REF=ghcr.io/mmjsmohit/react-agent-runner@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc REACT_AGENT_RUNNER_CHILD_DIGEST=sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee .github/scripts/rotate-warm-sandboxes.sh >"$tmp/ready-floor/stdout"
+grep -q 'Waiting to delete sole-ready: only 1 pool-owned unclaimed Pods are Ready; require 2.' "$tmp/ready-floor/stdout"
+standby_ready_line=$(grep -n '^standby-ready$' "$tmp/ready-floor/log" | head -1 | cut -d: -f1)
+delete_sole_line=$(grep -n 'delete sandbox sole-ready' "$tmp/ready-floor/log" | head -1 | cut -d: -f1)
+(( standby_ready_line < delete_sole_line ))
+grep -q '^removed=sole-ready$' "$ready_floor_out"
 
 # Force mode rotates same-image pre-change warm Sandboxes and waits for each
 # replacement before deleting the next one.
 mkdir "$tmp/force"; : >"$tmp/force/log"
+cat >"$tmp/force/template.json" <<'EOF'
+{"apiVersion":"agents.x-k8s.io/v1alpha1","kind":"SandboxTemplate","metadata":{"name":"react-agent-template","namespace":"default"},"spec":{"networkPolicyManagement":"Unmanaged","podTemplate":{"metadata":{"labels":{"app.kubernetes.io/name":"amiable-react-agent"}},"spec":{"dnsPolicy":"ClusterFirst"}}}}
+EOF
+cat >"$tmp/force/policy.json" <<'EOF'
+{"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy","metadata":{"name":"amiable-react-agent-network-policy","namespace":"default"},"spec":{"podSelector":{"matchLabels":{"app.kubernetes.io/name":"amiable-react-agent"}},"policyTypes":["Ingress","Egress"],"ingress":[{"from":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"default"}},"podSelector":{"matchLabels":{"app":"sandbox-router"}}}]}],"egress":[{"to":[{"ipBlock":{"cidr":"0.0.0.0/0","except":["10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","169.254.0.0/16"]}}],"ports":[{"protocol":"TCP","port":80},{"protocol":"TCP","port":443}]},{"to":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"kube-system"}},"podSelector":{"matchLabels":{"k8s-app":"kube-dns"}}}],"ports":[{"protocol":"UDP","port":53},{"protocol":"TCP","port":53}]},{"to":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"default"}},"podSelector":{"matchLabels":{"app":"llm-proxy"}}}],"ports":[{"protocol":"TCP","port":8090}]}]}}
+EOF
+cat >"$tmp/force/policy-absent.json" <<'EOF'
+{"absent":true,"kind":"networkpolicy","name":"amiable-react-agent-network-policy","namespace":"default"}
+EOF
+echo 0 >"$tmp/force/replacement_a_reads"
+echo 0 >"$tmp/force/replacement_pod_reads"
+echo 0 >"$tmp/force/selector_reads"
 cat >"$tmp/force/kubectl" <<'EOF'
 #!/usr/bin/env bash
 set -Eeuo pipefail
 d=${MOCK_FORCE:?}; echo "$*" >>"$d/log"; owner='[{"uid":"pool-uid","kind":"SandboxWarmPool","name":"react-agent-warm-pool"}]'
-sandbox(){ printf '{"metadata":{"name":"%s","ownerReferences":%s},"status":{"podName":"pod-%s"}}' "$1" "$owner" "$1"; }
+sandbox(){ printf '{"metadata":{"name":"%s","ownerReferences":%s},"spec":{"podTemplate":{"metadata":{"labels":{"app.kubernetes.io/name":"amiable-react-agent"}},"spec":{"automountServiceAccountToken":false,"dnsPolicy":"%s"}}},"status":{"podName":"pod-%s"}}' "$1" "${2:-$owner}" "${3:-ClusterFirst}" "$1"; }
 deleted_a=$(grep -c 'delete sandbox warm-a' "$d/log" || true); deleted_b=$(grep -c 'delete sandbox warm-b' "$d/log" || true)
 if [[ "$1 $2" == 'get sandboxwarmpool' ]]; then echo '{"metadata":{"uid":"pool-uid"}}'; exit; fi
+if [[ "$1 $2" == 'get sandboxtemplate' ]]; then cat "$d/template.json"; exit; fi
+if [[ "$1 $2" == 'get networkpolicy' ]]; then [[ ${MOCK_FORCE_POLICY_ABSENT:-false} == true ]] && exit 1; cat "$d/policy.json"; exit; fi
 if [[ "$1 $2" == 'get sandboxes' ]]; then
-  items=(); (( deleted_a==0 )) && items+=("$(sandbox warm-a)") || items+=("$(sandbox replacement-a)"); (( deleted_b==0 )) && items+=("$(sandbox warm-b)") || items+=("$(sandbox replacement-b)")
+  items=(); (( deleted_a==0 )) && items+=("$(sandbox warm-a)") || items+=("$(sandbox replacement-a)"); (( deleted_b==0 )) && items+=("$(sandbox warm-b)") || items+=("$(sandbox replacement-b)"); items+=("$(sandbox react-agent-warm-pool-864gj '[{"uid":"claim-active","kind":"SandboxClaim","name":"active-claim"}]')")
   (IFS=,; echo "{\"items\":[${items[*]}]}"); exit
 fi
-if [[ "$1 $2" == 'get sandbox' ]]; then sandbox "$3"; echo; exit; fi
-if [[ "$1 $2" == 'get pod' ]]; then printf '{"spec":{"containers":[{"name":"react-agent","image":"%s","env":[{"valueFrom":{"secretKeyRef":{"name":"amiable-secrets"}}}]}]},"status":{"conditions":[{"type":"Ready","status":"True"}],"containerStatuses":[{"name":"react-agent","imageID":"registry@%s"}]}}\n' "$REACT_AGENT_RUNNER_REF" "$REACT_AGENT_RUNNER_CHILD_DIGEST"; exit; fi
+if [[ "$1 $2" == 'get sandbox' ]]; then
+  if [[ "$3" == react-agent-warm-pool-864gj ]]; then sandbox "$3" '[{"uid":"claim-active","kind":"SandboxClaim","name":"active-claim"}]'
+  elif [[ "$3" == replacement-a ]]; then reads=$(cat "$d/replacement_a_reads"); echo $((reads+1)) >"$d/replacement_a_reads"; if (( reads < 1 )); then sandbox "$3" "$owner" None; else sandbox "$3"; fi
+  else sandbox "$3"; fi
+  echo; exit
+fi
+if [[ "$1 $2" == 'get pod' ]]; then
+  label=amiable-react-agent
+  if [[ "$3" == pod-replacement-a ]]; then reads=$(cat "$d/replacement_pod_reads"); echo $((reads+1)) >"$d/replacement_pod_reads"; (( reads < 1 )) && label=''; fi
+  printf '{"metadata":{"labels":{"app.kubernetes.io/name":"%s"}},"spec":{"containers":[{"name":"react-agent","image":"%s","env":[{"valueFrom":{"secretKeyRef":{"name":"amiable-secrets"}}}]}]},"status":{"conditions":[{"type":"Ready","status":"True"}],"containerStatuses":[{"name":"react-agent","imageID":"registry@%s"}]}}\n' "$label" "$REACT_AGENT_RUNNER_REF" "$REACT_AGENT_RUNNER_CHILD_DIGEST"; exit
+fi
+if [[ "$1 $2" == 'get pods' && "$*" == *'app.kubernetes.io/name=amiable-react-agent'* ]]; then reads=$(cat "$d/selector_reads"); echo $((reads+1)) >"$d/selector_reads"; if (( reads < 1 )); then echo '{"items":[]}'; else echo '{"items":[{"metadata":{"name":"selected-pod"}}]}'; fi; exit; fi
 if [[ "$1 $2" == 'get pods' ]]; then echo '{"items":[]}'; exit; fi
 if [[ "$1 $2" == 'delete sandbox' ]]; then exit; fi
 exit 2
 EOF
 chmod +x "$tmp/force/kubectl"; force_out="$tmp/force/out"
-PATH="$tmp/force:$PATH" MOCK_FORCE="$tmp/force" FORCE_ROTATE_ALL=true GITHUB_OUTPUT="$force_out" EXPECTED_WARM_REPLICAS=2 ROTATION_SLEEP_SECONDS=0 ROTATION_TIMEOUT_SECONDS=20 REACT_AGENT_RUNNER_REF=ghcr.io/mmjsmohit/react-agent-runner@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc REACT_AGENT_RUNNER_CHILD_DIGEST=sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee .github/scripts/rotate-warm-sandboxes.sh >/dev/null
+printf '%s\n' warm-a warm-b react-agent-warm-pool-864gj >"$tmp/force/targets"
+PATH="$tmp/force:$PATH" MOCK_FORCE="$tmp/force" FORCE_ROTATE_ALL=true FORCE_ROTATE_NAMES_FILE="$tmp/force/targets" EXPECTED_SANDBOX_TEMPLATE_FILE="$tmp/force/template.json" EXPECTED_SANDBOX_NETWORK_POLICY_FILE="$tmp/force/policy.json" GITHUB_OUTPUT="$force_out" EXPECTED_WARM_REPLICAS=2 ROTATION_SLEEP_SECONDS=0 ROTATION_TIMEOUT_SECONDS=20 REACT_AGENT_RUNNER_REF=ghcr.io/mmjsmohit/react-agent-runner@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc REACT_AGENT_RUNNER_CHILD_DIGEST=sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee .github/scripts/rotate-warm-sandboxes.sh >/dev/null
 [[ $(grep -c 'delete sandbox warm-' "$tmp/force/log") == 2 ]]
-first_replacement_ready=$(grep -n 'get pod pod-replacement-a' "$tmp/force/log" | head -1 | cut -d: -f1); second_delete=$(grep -n 'delete sandbox warm-b' "$tmp/force/log" | head -1 | cut -d: -f1)
+if grep -q 'delete sandbox react-agent-warm-pool-864gj' "$tmp/force/log"; then exit 1; fi
+mapfile -t delete_events < <(grep -n 'delete sandbox warm-' "$tmp/force/log")
+first_deleted=$(awk '{print $3}' <<<"${delete_events[0]}")
+first_replacement_ready=$(grep -n "get pod pod-replacement-${first_deleted#warm-}" "$tmp/force/log" | head -1 | cut -d: -f1)
+second_delete=${delete_events[1]%%:*}
 (( first_replacement_ready < second_delete ))
+(( $(cat "$tmp/force/replacement_a_reads") >= 2 ))
+(( $(cat "$tmp/force/replacement_pod_reads") >= 2 ))
+(( $(cat "$tmp/force/selector_reads") >= 2 ))
+PATH="$tmp/force:$PATH" MOCK_FORCE="$tmp/force" MOCK_FORCE_POLICY_ABSENT=true EXPECTED_SANDBOX_TEMPLATE_FILE="$tmp/force/template.json" EXPECTED_SANDBOX_NETWORK_POLICY_FILE="$tmp/force/policy-absent.json" GITHUB_OUTPUT=/dev/null EXPECTED_WARM_REPLICAS=2 ROTATION_SLEEP_SECONDS=0 ROTATION_TIMEOUT_SECONDS=5 REACT_AGENT_RUNNER_REF=ghcr.io/mmjsmohit/react-agent-runner@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc REACT_AGENT_RUNNER_CHILD_DIGEST=sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee .github/scripts/rotate-warm-sandboxes.sh >/dev/null
 
 # Rollback child resolution supports indexes and ordinary linux/amd64 manifests.
 cat >"$tmp/crane" <<'EOF'
@@ -211,19 +275,21 @@ cat >"$tmp/cf-old.json" <<'EOF'
 EOF
 cp "$tmp/amiable-old.json" "$tmp/secret-store/default_amiable-secrets.json"; cp "$tmp/cf-old.json" "$tmp/secret-store/cert-manager_cloudflare-api-token.json"
 cat >"$tmp/rollback-state.json" <<'EOF'
-{"amiable_changed":true,"runner_changed":false,"react_agent_runner_ref":"ghcr.io/mmjsmohit/react-agent-runner@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","react_agent_runner_child_digest":"sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}
+{"amiable_changed":true,"runner_changed":false,"template_changed":true,"react_agent_runner_ref":"ghcr.io/mmjsmohit/react-agent-runner@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","react_agent_runner_child_digest":"sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}
 EOF
 cat >"$tmp/kubectl" <<'EOF'
 #!/usr/bin/env bash
 set -Eeuo pipefail
 echo "$*" >>"${MOCK_LOG:?}"
 if [[ "$1 $2" == 'get secret' ]]; then n=$3; ns=default; for ((i=4;i<=$#;i++)); do [[ "${!i}" == -n ]] && { ((i+=1)); ns=${!i}; }; done; cat "$MOCK_STORE/${ns}_${n}.json"; exit; fi
+if [[ "$1 $2" == 'get sandboxtemplate' ]]; then echo '{"apiVersion":"agents.x-k8s.io/v1alpha1","kind":"SandboxTemplate","metadata":{"name":"react-agent-template","namespace":"default"},"spec":{"networkPolicyManagement":"Unmanaged","podTemplate":{"metadata":{"labels":{"app.kubernetes.io/name":"amiable-react-agent"}},"spec":{"dnsPolicy":"ClusterFirst"}}}}'; exit; fi
+if [[ "$1 $2" == 'get networkpolicy' ]]; then if [[ ${MOCK_POLICY_ABSENT:-false} == true ]]; then echo 'Error from server (NotFound): networkpolicies.networking.k8s.io "amiable-react-agent-network-policy" not found' >&2; exit 1; fi; echo '{"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy","metadata":{"name":"amiable-react-agent-network-policy","namespace":"default"},"spec":{"podSelector":{"matchLabels":{"app.kubernetes.io/name":"amiable-react-agent"}},"policyTypes":["Ingress","Egress"],"ingress":[],"egress":[]}}'; exit; fi
 if [[ "$1" == replace ]]; then f=$3; ns=$(jq -r '.metadata.namespace' "$f"); n=$(jq -r '.metadata.name' "$f"); cp "$f" "$MOCK_STORE/${ns}_${n}.json"; exit; fi
 exit 0
 EOF
 cat >"$tmp/rotate-ok" <<'EOF'
 #!/usr/bin/env bash
-echo "rotate force=${FORCE_ROTATE_ALL:-false} targets=$(cat "${FORCE_ROTATE_NAMES_FILE:-/dev/null}" 2>/dev/null)" >>"${MOCK_LOG:?}"
+echo "rotate force=${FORCE_ROTATE_ALL:-false} targets=$(cat "${FORCE_ROTATE_NAMES_FILE:-/dev/null}" 2>/dev/null) template=$(jq -cS . "${EXPECTED_SANDBOX_TEMPLATE_FILE:?}") policy=$(jq -cS . "${EXPECTED_SANDBOX_NETWORK_POLICY_FILE:?}")" >>"${MOCK_LOG:?}"
 EOF
 cat >"$tmp/capture-ok" <<'EOF'
 #!/usr/bin/env bash
@@ -232,8 +298,44 @@ EOF
 chmod +x "$tmp/kubectl" "$tmp/rotate-ok" "$tmp/capture-ok"
 PATH="$tmp:$PATH" MOCK_LOG="$tmp/rollback.log" MOCK_STORE="$tmp/secret-store" RUNNER_TEMP="$tmp" ROLLBACK_CAPTURE_COMMAND="$tmp/capture-ok" ROLLBACK_ROTATE_COMMAND="$tmp/rotate-ok" .github/scripts/rollback-production.sh "$tmp/rollback-state.json" "$tmp/amiable-old.json" "$tmp/cf-old.json" "$tmp/rollback-resources" "$tmp/rollback-dns.json" >/dev/null
 grep -q 'rollout restart deployment/llm-proxy-deployment' "$tmp/rollback.log"
-grep -q '^rotate force=true targets=warm-before$' "$tmp/rollback.log"
+grep -Fq 'rotate force=true targets=warm-before template={"apiVersion":"agents.x-k8s.io/v1alpha1","kind":"SandboxTemplate"' "$tmp/rollback.log"
+grep -Fq '"networkPolicyManagement":"Unmanaged"' "$tmp/rollback.log"
+grep -Fq 'policy={"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy"' "$tmp/rollback.log"
+
+# A failure before the mutating apply retains template_changed=false. Rollback
+# may restore captured resources, but must not force a warm-pool recycle.
+jq '.amiable_changed=false | .template_changed=false' "$tmp/rollback-state.json" >"$tmp/pre-apply-state.json"
+cat >"$tmp/rotate-must-not-run" <<'EOF'
+#!/usr/bin/env bash
+echo unexpected-rotation >>"${MOCK_LOG:?}"
+exit 99
+EOF
+chmod +x "$tmp/rotate-must-not-run"; : >"$tmp/pre-apply-rollback.log"
+PATH="$tmp:$PATH" MOCK_LOG="$tmp/pre-apply-rollback.log" MOCK_STORE="$tmp/secret-store" RUNNER_TEMP="$tmp" ROLLBACK_CAPTURE_COMMAND="$tmp/capture-ok" ROLLBACK_ROTATE_COMMAND="$tmp/rotate-must-not-run" .github/scripts/rollback-production.sh "$tmp/pre-apply-state.json" "$tmp/amiable-old.json" "$tmp/cf-old.json" "$tmp/rollback-resources" "$tmp/rollback-dns.json" >/dev/null
+if grep -q 'unexpected-rotation' "$tmp/pre-apply-rollback.log"; then exit 1; fi
+
+# Initial rollout rollback may restore the standalone policy to an absent prior
+# state. Preserve that as an explicit expected-state file for forced rotation.
+jq '.amiable_changed=false | .template_changed=true' "$tmp/rollback-state.json" >"$tmp/absent-policy-state.json"
+: >"$tmp/absent-policy-rollback.log"
+PATH="$tmp:$PATH" MOCK_POLICY_ABSENT=true MOCK_LOG="$tmp/absent-policy-rollback.log" MOCK_STORE="$tmp/secret-store" RUNNER_TEMP="$tmp" ROLLBACK_CAPTURE_COMMAND="$tmp/capture-ok" ROLLBACK_ROTATE_COMMAND="$tmp/rotate-ok" .github/scripts/rollback-production.sh "$tmp/absent-policy-state.json" "$tmp/amiable-old.json" "$tmp/cf-old.json" "$tmp/rollback-resources" "$tmp/rollback-dns.json" >/dev/null
+grep -Fq 'policy={"absent":true,"kind":"networkpolicy","name":"amiable-react-agent-network-policy","namespace":"default"}' "$tmp/absent-policy-rollback.log"
+
 grep -q 'FORCE_ROTATE_ALL=true FORCE_ROTATE_NAMES_FILE=' .github/scripts/deploy-production.sh
+grep -q 'template_changed:false' .github/scripts/deploy-production.sh
+grep -q 'live_template_spec=.*kubectl get sandboxtemplate' .github/scripts/deploy-production.sh
+grep -q 'app.kubernetes.io/name=react-agent-template -o json' .github/scripts/deploy-production.sh
+template_state_line=$(grep -n "'.template_changed=\$t'" .github/scripts/deploy-production.sh | cut -d: -f1)
+# Match the literal variable reference in the deployment script.
+# shellcheck disable=SC2016
+mutating_apply_line=$(grep -n 'kubectl apply -f "$rendered"' .github/scripts/deploy-production.sh | cut -d: -f1)
+(( template_state_line < mutating_apply_line ))
+rollback_capture_line=$(grep -n 'ROLLBACK_CAPTURE_COMMAND' .github/scripts/rollback-production.sh | head -1 | cut -d: -f1)
+rollback_restore_line=$(grep -n 'restore-managed-resources.sh' .github/scripts/rollback-production.sh | head -1 | cut -d: -f1)
+# Match the literal variable reference in the script.
+# shellcheck disable=SC2016
+rollback_rotate_line=$(grep -n 'FORCE_ROTATE_NAMES_FILE="$rollback_targets"' .github/scripts/rollback-production.sh | head -1 | cut -d: -f1)
+(( rollback_capture_line < rollback_restore_line && rollback_restore_line < rollback_rotate_line ))
 
 # The live smoke test must adopt a pre-existing warm Sandbox without env-based
 # cold-start semantics and prove WarmPool -> SandboxClaim owner transfer.
@@ -242,6 +344,10 @@ grep -q 'warm_names' .github/scripts/verify-live-sandbox.sh
 grep -q 'kind=="SandboxClaim"' .github/scripts/verify-live-sandbox.sh
 grep -q 'kind!="SandboxWarmPool"' .github/scripts/verify-live-sandbox.sh
 grep -q 'trap cleanup EXIT' .github/scripts/verify-live-sandbox.sh
+grep -q "dnsPolicy}') == ClusterFirst" .github/scripts/verify-live-sandbox.sh
+grep -q 'llm-proxy-svc.default.svc.cluster.local' .github/scripts/verify-live-sandbox.sh
+grep -q 'net.connect({host:"kubernetes.default.svc",port:443})' .github/scripts/verify-live-sandbox.sh
+grep -q '/api/v1/conversation' .github/scripts/verify-live-sandbox.sh
 cat >"$tmp/rollback-fails" <<'EOF'
 #!/usr/bin/env bash
 exit 9

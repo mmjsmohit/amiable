@@ -45,6 +45,35 @@ claim_uid=$(kubectl get sandboxclaim "$claim" -n default -o jsonpath='{.metadata
 adopted=$(kubectl get sandbox "$sandbox" -n default -o json)
 jq -e --arg uid "$claim_uid" --arg name "$claim" --arg pool_uid "$pool_uid" 'any(.metadata.ownerReferences[]?;.kind=="SandboxClaim" and .uid==$uid and .name==$name) and all(.metadata.ownerReferences[]?;(.kind!="SandboxWarmPool" or .uid!=$pool_uid))' <<<"$adopted" >/dev/null || { printf 'Warm Sandbox ownership did not transfer to the SandboxClaim.\n' >&2; exit 1; }
 kubectl wait sandbox "$sandbox" -n default --for=condition=Ready --timeout=10m
+adopted=$(kubectl get sandbox "$sandbox" -n default -o json)
+pod=$(jq -r '.status.podName//.status.podRef.name//empty' <<<"$adopted")
+if [[ -z "$pod" ]]; then
+  pod=$(kubectl get pods -n default -o json | jq -r --arg sandbox "$sandbox" '.items[]|select(any(.metadata.ownerReferences[]?;.kind=="Sandbox" and .name==$sandbox))|.metadata.name' | head -1)
+fi
+[[ -n "$pod" ]] || { printf 'Adopted Sandbox did not report an owned Pod.\n' >&2; exit 1; }
+[[ $(kubectl get pod "$pod" -n default -o jsonpath='{.spec.dnsPolicy}') == ClusterFirst ]] || { printf 'Adopted Sandbox Pod is not using dnsPolicy ClusterFirst.\n' >&2; exit 1; }
+
+# Check the resolver as configured inside the newly adopted sandbox, then prove
+# both Service discovery and the narrowly allowed proxy flow work from that Pod.
+resolver=$(kubectl exec "$pod" -n default -- cat /etc/resolv.conf)
+grep -Eq '^search .*default\.svc\.cluster\.local' <<<"$resolver" || { printf 'Sandbox resolver lacks the default Service search domain.\n' >&2; exit 1; }
+kube_dns_ip=$(kubectl get service kube-dns -n kube-system -o jsonpath='{.spec.clusterIP}')
+mapfile -t nameservers < <(awk '$1=="nameserver"{print $2}' <<<"$resolver")
+if (( ${#nameservers[@]} != 1 )) || [[ "${nameservers[0]:-}" != "$kube_dns_ip" ]]; then
+  printf 'Sandbox resolver nameservers are %s, want only kube-dns %s.\n' "${nameservers[*]:-none}" "$kube_dns_ip" >&2
+  exit 1
+fi
+kubectl exec "$pod" -n default -- node -e 'require("dns").promises.lookup("llm-proxy-svc.default.svc.cluster.local").then(r=>{if(!r.address)process.exit(1)}).catch(e=>{console.error(e);process.exit(1)})'
+# JavaScript template interpolation must remain literal for node.
+# shellcheck disable=SC2016
+kubectl exec "$pod" -n default -- node -e 'fetch("http://llm-proxy-svc.default.svc.cluster.local:8090/readyz",{signal:AbortSignal.timeout(30000)}).then(r=>{if(!r.ok)throw Error(`status ${r.status}`)}).catch(e=>{console.error(e);process.exit(1)})'
+# Service DNAT ordering relative to Standard NetworkPolicy is CNI-specific.
+# Assert the production security outcome with a raw TCP connection, avoiding a
+# false negative from Kubernetes API TLS certificate verification.
+if kubectl exec "$pod" -n default -- node -e 'const net=require("net");const s=net.connect({host:"kubernetes.default.svc",port:443});s.setTimeout(5000);s.once("connect",()=>process.exit(0));s.once("error",()=>process.exit(1));s.once("timeout",()=>process.exit(1))'; then
+  printf 'Sandbox unexpectedly reached the Kubernetes API Service.\n' >&2
+  exit 1
+fi
 
 agent="https://$sandbox.5000.$ROUTER_DOMAIN"
 
@@ -164,6 +193,28 @@ jq -e --arg pid "$smoke_project" '.bound == true and .project_id == $pid and .wo
   < <(curl --fail --silent --show-error "$agent/api/v1/status") >/dev/null \
   || { printf 'Bound sandbox did not report a ready workspace for %s.\n' "$smoke_project" >&2; exit 1; }
 
+# This traverses agent -> ClusterFirst DNS -> llm-proxy -> provider and back,
+# proving the production conversation path rather than only proxy readiness.
+smoke_nonce="AMIABLE_DEPLOY_SMOKE_${GITHUB_RUN_ID:-local}_${GITHUB_RUN_ATTEMPT:-1}_${RANDOM}_$(date +%s%N)"
+conversation_body=$(jq -cn --arg nonce "$smoke_nonce" '{prompt:("Include this exact nonce in your response: "+$nonce),stateless:true}')
+read -r conversation_ts conversation_sig < <(BIND_BODY="$conversation_body" BIND_SANDBOX="$sandbox" BIND_PATH=/api/v1/conversation python3 - <<'PY'
+import hashlib, hmac, os, time
+body=os.environ["BIND_BODY"].encode(); ts=str(int(time.time()))
+fields=["amiable-bind-v1","POST",os.environ["BIND_PATH"],os.environ["BIND_SANDBOX"],"default","5000",ts,hashlib.sha256(body).hexdigest()]
+canonical="".join(f"{len(f)}:{f}\n" for f in fields).encode()
+print(ts,hmac.new(os.environ["SANDBOX_BIND_SECRET"].encode(),canonical,hashlib.sha256).hexdigest())
+PY
+)
+conversation_file=$(mktemp "${RUNNER_TEMP:-/tmp}/conversation-smoke.XXXXXX")
+conversation_status=$(curl --silent --show-error --max-time 300 --output "$conversation_file" --write-out '%{http_code}' \
+  -X POST -H 'Content-Type: application/json' \
+  -H "X-Sandbox-ID: $sandbox" -H 'X-Sandbox-Namespace: default' -H 'X-Sandbox-Port: 5000' \
+  -H "X-Amiable-Bind-Timestamp: $conversation_ts" -H "X-Amiable-Bind-Signature: $conversation_sig" \
+  --data "$conversation_body" "https://$ROUTER_DOMAIN/api/v1/conversation")
+conversation=$(cat "$conversation_file"); rm -f "$conversation_file"
+[[ "$conversation_status" == 200 ]] || { printf 'Conversation smoke returned HTTP %s: %s\n' "$conversation_status" "$conversation" >&2; exit 1; }
+jq -e --arg nonce "$smoke_nonce" '.response | contains($nonce)' <<<"$conversation" >/dev/null || { printf 'Conversation smoke response omitted its nonce.\n' >&2; exit 1; }
+
 # This endpoint is a broadcast stream and intentionally does not echo client
 # frames. A clean close after sending a text frame proves upgrade + bidirectional
 # frame handling without waiting for unrelated agent activity.
@@ -178,4 +229,4 @@ until preview=$(curl --fail --silent --show-error "https://$sandbox.3000.$ROUTER
   sleep 5
 done
 
-printf 'Disposable claim %s validated Sandbox %s: warm adoption, authenticated bind, workspace, HTTP, WSS, and preview.\n' "$claim" "$sandbox"
+printf 'Disposable claim %s validated Sandbox %s: warm adoption, ClusterFirst DNS, LLM proxy, conversation, authenticated bind, workspace, HTTP, WSS, and preview.\n' "$claim" "$sandbox"

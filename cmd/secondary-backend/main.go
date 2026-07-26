@@ -81,9 +81,6 @@ func main() {
 	}
 	llmAPIKey := os.Getenv("LLM_API_KEY")
 	llmModel := os.Getenv("LLM_MODEL")
-	if llmModel == "" {
-		llmModel = "gemini-2.5-flash"
-	}
 
 	// S3_BUCKET / S3_REGION / S3_ENDPOINT / S3_ACCESS_KEY / S3_SECRET_KEY are the
 	// canonical names (they are what sandbox-template.yaml injects). The primary

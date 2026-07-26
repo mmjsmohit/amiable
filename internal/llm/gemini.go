@@ -21,7 +21,7 @@ type GeminiProvider struct {
 
 func NewGeminiProvider(apiKey, model string) *GeminiProvider {
 	if model == "" {
-		model = "gemini-2.5-flash"
+		model = "gemini-3.5-flash"
 	}
 	return &GeminiProvider{
 		apiKey: apiKey,
@@ -59,6 +59,7 @@ func (p *GeminiProvider) ChatCompletion(ctx context.Context, req ChatRequest) (*
 					args = map[string]interface{}{}
 				}
 				content.Parts = append(content.Parts, geminiPart{
+					ThoughtSignature: tc.ThoughtSignature,
 					FunctionCall: &geminiFunctionCall{
 						Name: tc.Function.Name,
 						Args: args,
@@ -163,6 +164,7 @@ func (p *GeminiProvider) ChatCompletion(ctx context.Context, req ChatRequest) (*
 				tc := ToolCall{}
 				tc.ID = part.FunctionCall.Name
 				tc.Type = "function"
+				tc.ThoughtSignature = part.ThoughtSignature
 				tc.Function.Name = part.FunctionCall.Name
 				argsBytes, _ := json.Marshal(part.FunctionCall.Args)
 				tc.Function.Arguments = string(argsBytes)
@@ -189,6 +191,7 @@ type geminiContent struct {
 
 type geminiPart struct {
 	Text             string                  `json:"text,omitempty"`
+	ThoughtSignature string                  `json:"thoughtSignature,omitempty"`
 	FunctionCall     *geminiFunctionCall     `json:"functionCall,omitempty"`
 	FunctionResponse *geminiFunctionResponse `json:"functionResponse,omitempty"`
 }

@@ -533,16 +533,28 @@ func (s *agentServer) handleBindProject(w http.ResponseWriter, r *http.Request) 
 
 // handleConversation implements POST /api/v1/conversation.
 func (s *agentServer) handleConversation(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Prompt string `json:"prompt"`
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid request body")
+		return
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	var req struct {
+		Prompt    string `json:"prompt"`
+		Stateless bool   `json:"stateless,omitempty"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
 	if req.Prompt == "" {
 		writeJSONError(w, http.StatusBadRequest, "prompt is required")
 		return
+	}
+	if req.Stateless {
+		if err := s.bindVerifier.Verify(bindauth.RequestFromHTTP(r), r.Header.Get(bindauth.TimestampHeader), r.Header.Get(bindauth.SignatureHeader), body, time.Now()); err != nil {
+			writeJSONError(w, http.StatusUnauthorized, "stateless conversation authentication failed")
+			return
+		}
 	}
 
 	res := s.resources.Load()
@@ -555,7 +567,7 @@ func (s *agentServer) handleConversation(w http.ResponseWriter, r *http.Request)
 	}
 
 	slog.Info("Running agent loop", "projectId", projectID, "prompt", req.Prompt)
-	response, err := agent.RunAgent(r.Context(), projectID, req.Prompt, res.db, provider, s.registry, s.wsServer)
+	response, err := agent.RunAgentWithOptions(r.Context(), projectID, req.Prompt, res.db, provider, s.registry, s.wsServer, agent.RunOptions{Stateless: req.Stateless})
 	if err != nil {
 		slog.Error("Agent execution failed", "error", err)
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
