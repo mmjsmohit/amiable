@@ -29,10 +29,10 @@ spec:
       containers:
         - name: react-agent
           # Holds Node.js, the Go agent binary and npm.
-          # Pinned tag, not :latest — sandboxes are created continuously, so a
-          # mutable tag means concurrently running sandboxes can be on different
-          # agent builds. Keep in sync with IMAGE_TAG in the Makefile.
-          image: mmjsmohit/react-agent-runner:v0.1.0
+          # Kustomize replacement anchor only; this tag is intentionally not a
+          # deployable default. Make and production automation must replace it
+          # with a verified public GHCR @sha256 reference before applying.
+          image: mmjsmohit/react-agent-runner:seed-required
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 5000

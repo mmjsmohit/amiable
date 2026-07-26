@@ -1,153 +1,178 @@
 # Security
 
-## Action required: rotate the leaked Cloudflare R2 credentials
+## Action required: rotate leaked Cloudflare R2 credentials
 
-**Live Cloudflare R2 (S3-compatible) credentials were committed to this
-repository's git history.** They were hardcoded as *default values* in
-`internal/config/config.go` — an R2 access key ID, its secret access key, and the
-bucket endpoint hostname — so the running service used them even with no
-environment configured.
+Live Cloudflare R2 credentials were committed to this repository's history as
+defaults in `internal/config/config.go`. They were introduced in `11f8eb2` and
+removed from the working tree in `1dfe0d3`, but removal from `HEAD` does not
+revoke them. Every clone, fork, fetched pack, and CI cache may retain them.
 
-They were removed from the working tree in commit `1dfe0d3`
-("feat(k8s): make cluster deployment IP-agnostic and remove committed secrets"),
-which introduced them in `11f8eb2` ("feat: add sandbox k8s manifest and
-initialize project crud").
+1. In Cloudflare **R2 → Manage R2 API Tokens**, identify the exposed access key,
+   audit R2 metrics and account audit logs, and revoke the old token.
+2. Create a replacement with Object Read & Write access only to the Amiable
+   bucket, not account-wide administration.
+3. Store replacements only in a local ignored `.env` or the GitHub `production`
+   environment. Never paste values into a ticket, chat, log, manifest, or CLI
+   argument.
+4. Do not treat a history rewrite as remediation. Rotation is the fix.
 
-**Removing a secret from `HEAD` does not invalidate it.** The values are still
-readable in every clone, fork, fetched pack and CI cache of this repository, and
-they remain valid until they are rotated at the provider. Anyone who ever cloned
-this repo can read them with a single command.
-
-### What to do
-
-1. **Rotate the R2 API token in the Cloudflare dashboard.**
-   - Cloudflare dashboard → **R2** → **Manage R2 API Tokens**.
-   - Find the token whose Access Key ID matches the one in the history (see
-     "Locating the leaked values" below) and **Delete / Roll** it. Deleting is
-     preferable — it revokes the old credential immediately, whereas simply
-     creating a new token leaves the leaked one live.
-   - Create a replacement token scoped as narrowly as possible: **Object
-     Read & Write** on the single Amiable bucket only, not account-wide admin.
-2. **Audit for misuse before rotating away the evidence.** Check the bucket for
-   unexpected objects, deletions, or egress:
-   Cloudflare dashboard → **R2** → the bucket → **Metrics**, plus account
-   **Audit Logs**. Note the leak window: the credentials were exposed from
-   `11f8eb2` until they are rotated, not until `1dfe0d3`.
-3. **Supply the new credentials via environment variables / Kubernetes
-   Secrets only** — see [Supplying credentials](#supplying-credentials).
-4. **Do not attempt to erase the history.** Rewriting it (`git filter-repo`,
-   force-push) invalidates every existing clone and PR while doing nothing to
-   invalidate an already-copied credential. Rotation is the fix; history rewrite
-   is at best cosmetic cleanup afterwards.
-
-Also rotate, on the same basis:
-
-- **`JWT_SECRET`** — a hardcoded default (`"8000"`) shipped in the same commits.
-  Any token signed with it is forgeable by anyone reading the history. It is now
-  required at startup with no default, so a deployment cannot accidentally fall
-  back to it, but a previously deployed instance may still be using it. Generate
-  a fresh one (`openssl rand -base64 48`); this invalidates existing sessions,
-  which is the intended effect.
-
-### Locating the leaked values
-
-To identify exactly which credential to revoke without copying it anywhere:
+To identify the key without copying its secret:
 
 ```bash
-# Show the commits that added/removed the hardcoded defaults.
 git log --all --oneline -S 'S3_ACCESS_KEY_ID' -- internal/config/config.go
-
-# Read the access key ID as it appeared, to match it in the Cloudflare dashboard.
 git show 11f8eb2:internal/config/config.go | grep S3_ACCESS_KEY_ID
 ```
 
-Match the Access Key ID against the token list in the R2 dashboard. Never paste
-the secret access key into a ticket, chat message, or CI log.
+Also rotate any deployment still using the historical `JWT_SECRET` default.
+Generate a fresh signing key (`openssl rand -base64 48`); invalidating old
+sessions is expected.
 
-## Supplying credentials
+## Credential handling
 
-No credential belongs in the repository — not in source defaults, not in a
-committed manifest, not in `.env`. `.gitignore` excludes `.env` and any
-`*kubeconfig*` file; [`.env.example`](.env.example) is the template and holds
-only placeholders.
+No credential belongs in source defaults, committed manifests, `.env.example`,
+or build layers. `.env` and kubeconfig files must remain ignored.
 
-### Local development
+For local development, copy `.env.example` to `.env`. Canonical R2 variables
+are `S3_BUCKET`, `S3_REGION`, `S3_ENDPOINT`, `S3_ACCESS_KEY`, and
+`S3_SECRET_KEY`. The primary backend accepts older names only as deprecated
+fallbacks. `LLM_API_KEY` belongs only in `llm-proxy`; model-authored sandbox code
+must not receive an upstream provider key.
 
-Copy the template and fill it in. `.env` is gitignored.
+The production GitHub environment contains:
 
-```bash
-cp .env.example .env
-$EDITOR .env
-```
+- Secrets: `LKE_KUBECONFIG_B64`, `LLM_API_KEY`, `R2_BUCKET`, `R2_REGION`,
+  `R2_ENDPOINT`, `R2_ACCESS_KEY`, `R2_SECRET_KEY`, and
+  `CLOUDFLARE_API_TOKEN`.
+- Non-secret variables: `ROUTER_DOMAIN`, `CLOUDFLARE_ZONE_ID`,
+  `CLOUDFLARE_ZONE_NAME`, `ACME_EMAIL`, `EXPECTED_KUBE_CONTEXT`, `GHCR_OWNER`,
+  `INGRESS_CHART_VERSION`, `INGRESS_CONTROLLER_VERSION`,
+  `CERT_MANAGER_VERSION`, `AGENT_SANDBOX_VERSION`, and `DNS_TTL`.
 
-Relevant variables:
+The workflow creates `default/amiable-secrets` with exactly `llm-api-key`,
+`r2-bucket`, `r2-region`, `r2-endpoint`, `r2-access-key`, and `r2-secret-key`.
+It creates `cert-manager/cloudflare-api-token` with exactly `api-token`.
+Kubeconfig is decoded only to a mode-0600 runner-temporary file and is never a
+cluster Secret. Kubernetes Secrets are merely base64-encoded unless cluster
+encryption at rest is enabled; restrict RBAC accordingly.
 
-| Variable | Purpose |
-|---|---|
-| `S3_ACCESS_KEY`, `S3_SECRET_KEY` | R2/S3 credentials |
-| `S3_BUCKET`, `S3_REGION`, `S3_ENDPOINT` | R2/S3 target |
-| `JWT_SECRET` | Session token signing key (required, no default) |
-| `LLM_API_KEY` | Upstream LLM provider key — only `llm-proxy` needs it |
-| `FRONTEND_URL` | Allowed browser origin(s) for CORS |
+Secret application and comparison run without shell tracing. Desired/live data
+is canonically hashed, and only changed/unchanged state is logged. Protected
+rollback files containing prior Secret data stay mode 0600 in the runner temp
+directory, are never uploaded, and are deleted in an `always()` cleanup.
 
-The primary backend also accepts the older `S3_BUCKET_NAME`, `S3_REGION_NAME`,
-`S3_ENDPOINT_URL`, `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY` spellings as
-deprecated fallbacks; prefer the canonical names above.
+## CI/CD trust boundary
 
-### Kubernetes
+- Protect `main`, protect `v*` tags, and restrict the required-reviewer
+  `production` environment to protected `main`. Production is manual only and
+  rejects dispatch from any other ref.
+- Exact-commit CI has `contents: read` only. Publication alone receives
+  `packages: write`, `id-token: write`, and `attestations: write`. Deployment
+  preflight receives only `contents: read`, `packages: read`, and
+  `attestations: read`; cluster mutation does not receive registry credentials.
+- Public GHCR packages are intentional. Before publication, ensure no image
+  layer/config contains runtime credentials. SHA tags are append-only; existing
+  tags must verify or fail and are never overwritten. Protected release tags
+  alias an existing attested SHA digest and never rebuild.
+- Every deployed image is an immutable parent OCI index digest with GitHub build
+  provenance. Deployment verifies all three attestations, the linux/amd64 child
+  descriptor, and child source/revision labels before any cluster mutation.
 
-Credentials live in the `amiable-secrets` Secret and are injected with
-`secretKeyRef`, never as literal values in a manifest. Build the Secret from your
-environment:
+There are no long-lived GHCR credentials. The runner may authenticate to GHCR
+with the ephemeral repository `GITHUB_TOKEN` for publication or
+`gh attestation verify`; it then logs out and removes Docker auth. A separate
+clean, logged-out pull proves anonymous access. Do not create a PAT,
+`ghcr-pull`/Docker config Secret, or `imagePullSecrets`. Kubernetes pulls the
+three public packages anonymously.
 
-```bash
-export LLM_API_KEY="..." R2_BUCKET="..." R2_REGION="auto" \
-       R2_ENDPOINT="https://<account-id>.r2.cloudflarestorage.com" \
-       R2_ACCESS_KEY="..." R2_SECRET_KEY="..."
+The checked-in nip.io base has no deployable image defaults: its three
+`:seed-required` values are replacement anchors. `make cluster-render`,
+`cluster-deploy`, and `cluster-bootstrap` require exact `LLM_PROXY_IMAGE`,
+`SANDBOX_ROUTER_IMAGE`, and
+`REACT_AGENT_RUNNER_IMAGE` public GHCR parent-index references at immutable
+`@sha256` digests. It rejects missing/malformed/wrong-package/tagged values,
+proves anonymous resolution with a clean Docker config, and fails if an anchor
+survives rendering. Obtain all three refs from one successful Stage B SHA; never
+substitute child digests or private/mutable references.
 
-make cluster-secrets
-```
+The publisher reconciles `llm-proxy`, `sandbox-router`, then
+`react-agent-runner` sequentially in one serialized job. On first publication it
+may create and attest private packages, then fail the logged-out visibility
+gate. Make all three packages public and rerun the same SHA: valid existing tags
+are verified no-ops and the run must finish with anonymous pulls for all three.
+An absent tag can be built on rerun, but an existing unattested or mismatched tag
+fails closed and is not repaired automatically.
 
-`make cluster-secrets` builds the Secret manifest on stdin and pipes it to
-`kubectl apply -f -`, so values never appear in any process's argv — unlike
-`kubectl create secret --from-literal=...`, which is visible to `ps` and to audit
-tooling. It is idempotent, so **re-running it is how you rotate**: update the
-exported values and run it again, then restart the consumers so they pick up the
-new values:
+## Router and workload boundary
 
-```bash
-kubectl rollout restart deployment/llm-proxy-deployment
-kubectl rollout restart deployment/sandbox-router-deployment
-```
+The Sandbox Router is deliberately **public and unauthenticated** in both the
+base LoadBalancer and production HTTPS configuration. It accepts a
+caller-controlled sandbox ID/namespace/port and proxies into sandbox Services.
+TLS protects transport; it does not add identity, authentication, authorization,
+or tenant isolation. CORS is also not an authentication boundary. The managed
+SandboxTemplate network policy restricts sandbox ingress to the router but does
+not authenticate router callers.
 
-Sandboxes read the Secret through `deployments/k8s/sandbox-template.yaml`, so
-existing sandbox pods must be recycled to pick up rotated keys.
+Do not expose sensitive cluster Services through this router. Treat
+model-authored code as untrusted; in particular, the agent's unrestricted shell
+tool means workspace file containment is not a complete sandbox boundary.
 
-Note that a Kubernetes Secret is only base64-encoded, not encrypted, unless
-encryption at rest is enabled on the cluster. Anyone with `get secret` in the
-namespace can read it, so keep RBAC tight.
+When `FRONTEND_URL` is unset, the primary backend and router allow CORS from
+`*`. Set the intended comma-separated browser origins wherever those services
+are exposed beyond development. CORS limits browser behavior only; it does not
+authenticate direct clients or make the public router private.
 
-### CI and other automation
+This Kubernetes production path is **data-plane only**: `llm-proxy`,
+`sandbox-router`, and `react-agent-runner` via SandboxTemplate/WarmPool, plus
+agent-sandbox, ingress, and TLS infrastructure. It does not deploy the Next.js
+frontend, primary backend, PostgreSQL, migrations, or router authentication.
+The environment URL (`https://<ROUTER_DOMAIN>/healthz`) is not the Amiable app,
+and managed PostgreSQL selection is not part of this security/deployment model.
 
-Use the platform's secret store (GitHub Actions encrypted secrets, or your
-provider's equivalent) and expose values as environment variables to the job.
-Never `echo` a secret, and never write one into a build artifact or log.
+## Rotation and rollback safety
 
-## Other security notes
+Changing `amiable-secrets` restarts the proxy and rotates eligible warm
+Sandboxes even when image digests are unchanged. The deploy sets
+`FORCE_ROTATE_ALL=true` and snapshots every initially eligible unclaimed
+pool-owned Sandbox; rollback does the same when restoring changed Secret data.
+Rotation deletes only one
+unclaimed, warm-pool-owned **Sandbox CR** at a time after rechecking its
+ownership/claim state, then waits for a ready replacement before continuing.
+Claimed Sandboxes are never changed. Never delete sandbox Pods directly or
+bulk-delete Sandbox CRs; applying a SandboxTemplate does not refresh existing
+warm Sandboxes.
 
-- **The Sandbox Router is an unauthenticated public LoadBalancer proxy.** It
-  accepts a caller-controlled sandbox ID, namespace and port and proxies to
-  `<name>.<namespace>.svc.<cluster-domain>`. There is no authentication on it
-  today. Do not expose it to the internet with anything sensitive reachable in
-  the cluster; the `networkPolicyManagement: Managed` setting on the
-  SandboxTemplate restricts sandbox *ingress* to the router but does not
-  authenticate the router's own callers.
-- **CORS defaults to `*` when `FRONTEND_URL` is unset.** That is a development
-  convenience: with a wildcard, any site a user visits can issue cross-origin
-  calls to the API from their browser. Always set `FRONTEND_URL` in production.
-- **Sandboxes hold no LLM provider key.** They run with `LLM_PROVIDER=proxy` and
-  route through `llm-proxy`, which is the only process holding `LLM_API_KEY`.
-  Keep it that way — a sandbox runs model-authored code.
+On an error after mutation begins, the deploy script passes captured state, both
+exact Secret snapshots, the managed-Kubernetes snapshot directory, and the DNS
+snapshot to rollback. Its scope is the managed proxy/router Deployments and
+Services, runner SandboxTemplate/WarmPool, router Ingress/Certificate/issuer,
+both exact Secrets, and the three managed Cloudflare DNS names. Required
+proxy/router rollouts and eligible unclaimed warm-Sandbox rotation follow.
+
+This does not undo agent-sandbox, F5, or cert-manager installation/upgrade,
+which precede rollback capture, and it does not mandate full post-rollback
+HTTPS/WSS/preview verification. The original deployment remains failed and
+records rollback success/failure. Require a controlled forced-failure test
+before treating that result as evidence of end-to-end safe recovery.
+
+Normal production verification mandates workload/runtime digest checks, TLS
+certificate state, HTTP redirect, HTTPS health, and a disposable live
+SandboxClaim tested over routed HTTP, WSS, and preview. The workflow installs a
+checksum-pinned `websocat` and deletes the claim through normal lifecycle
+cleanup. Diagnostics and summaries must remain redacted. Scan workflow
+logs/artifacts for kubeconfig, LLM, R2, Cloudflare, registry auth, and base64
+Secret disclosure before accepting a release.
+
+The mandatory live claim contains `warmPoolRef` only—no `spec.env`. Validation
+records pre-existing pool-owned Sandbox names, requires the claim to adopt one
+of them, then proves its ownerReference transferred from the WarmPool to the
+new SandboxClaim UID/name before testing routes. This prevents a cold-starting
+claim from being reported as warm-pool adoption.
+
+Cloudflare reconciliation `PATCH`es existing records using routing fields only,
+preserving comments, tags, settings, and server metadata. Rollback restores only
+the allowlisted mutable routing fields plus captured optional `comment`, `tags`,
+and `settings`; it never replays IDs/timestamps and fails on ambiguous multiple
+record sets.
 
 ## Reporting a vulnerability
 

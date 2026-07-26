@@ -1,0 +1,3 @@
+images:
+  - kind: SandboxTemplate
+    path: spec/podTemplate/spec/containers[]/image

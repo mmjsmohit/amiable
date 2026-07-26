@@ -14,34 +14,128 @@ generate:
 	sqlc generate
 migrate:
 	migrate -database "$(DATABASE_URL)" -path internal/database/migrations up
-# Image tag applied to every service image. This MUST match the tags pinned in
-# deployments/k8s/*.yaml — the manifests no longer reference :latest, because a
-# mutable tag makes a rollout unreproducible (nodes can end up running different
-# builds) and defeats rollback. Bump this and the manifests together:
-#   make docker-build-all IMAGE_TAG=v0.2.0
-# Each target also tags :latest so `docker push ...:latest` keeps working for
-# anyone following the older walkthrough.
+# Image tag applied to every public GHCR build. Publication automation uses
+# sha-<full commit>. Checked-in Kubernetes images are replacement anchors, not
+# deployable defaults; cluster deployment requires verified immutable digests.
+# No target creates or pushes a mutable latest tag.
+GHCR_REGISTRY ?= ghcr.io
+GHCR_OWNER ?= mmjsmohit
 IMAGE_TAG ?= v0.1.0
+IMAGE_PLATFORM ?= linux/amd64
+OCI_SOURCE ?= https://github.com/mmjsmohit/amiable
+OCI_REVISION ?= $(shell git rev-parse HEAD)
+OCI_VERSION ?= $(IMAGE_TAG)
+OCI_CREATED ?= $(shell git show -s --format=%cI HEAD)
+OCI_LABELS = \
+	--label org.opencontainers.image.source=$(OCI_SOURCE) \
+	--label org.opencontainers.image.revision=$(OCI_REVISION) \
+	--label org.opencontainers.image.version=$(OCI_VERSION) \
+	--label org.opencontainers.image.created=$(OCI_CREATED)
 
 docker-build-be-secondary:
-	docker build --no-cache --platform linux/amd64 \
-		-t mmjsmohit/react-agent-runner:$(IMAGE_TAG) \
-		-t mmjsmohit/react-agent-runner:latest \
+	docker buildx build --no-cache --load --platform $(IMAGE_PLATFORM) \
+		$(OCI_LABELS) \
+		-t $(GHCR_REGISTRY)/$(GHCR_OWNER)/react-agent-runner:$(IMAGE_TAG) \
 		-f deployments/docker/secondary-backend/Dockerfile .
 
 docker-build-router:
-	docker build --no-cache --platform linux/amd64 \
-		-t mmjsmohit/sandbox-router:$(IMAGE_TAG) \
-		-t mmjsmohit/sandbox-router:latest \
+	docker buildx build --no-cache --load --platform $(IMAGE_PLATFORM) \
+		$(OCI_LABELS) \
+		-t $(GHCR_REGISTRY)/$(GHCR_OWNER)/sandbox-router:$(IMAGE_TAG) \
 		-f deployments/docker/sandbox-router/Dockerfile .
 
 docker-build-llm-proxy:
-	docker build --no-cache --platform linux/amd64 \
-		-t mmjsmohit/llm-proxy:$(IMAGE_TAG) \
-		-t mmjsmohit/llm-proxy:latest \
+	docker buildx build --no-cache --load --platform $(IMAGE_PLATFORM) \
+		$(OCI_LABELS) \
+		-t $(GHCR_REGISTRY)/$(GHCR_OWNER)/llm-proxy:$(IMAGE_TAG) \
 		-f deployments/docker/llm-proxy/Dockerfile .
 
 docker-build-all: docker-build-be-secondary docker-build-router docker-build-llm-proxy
+
+KUSTOMIZE ?= kubectl kustomize
+IMAGE_INSPECT ?= docker buildx imagetools inspect
+
+# Required by cluster-render/cluster-deploy after public SHA images are seeded.
+# Each value must be the named public GHCR package at an immutable sha256 digest.
+LLM_PROXY_IMAGE ?=
+SANDBOX_ROUTER_IMAGE ?=
+REACT_AGENT_RUNNER_IMAGE ?=
+CLUSTER_RENDER_OUTPUT ?=
+export LLM_PROXY_IMAGE SANDBOX_ROUTER_IMAGE REACT_AGENT_RUNNER_IMAGE CLUSTER_RENDER_OUTPUT
+
+help:
+	@printf '%s\n' \
+	  'Build targets:' \
+	  '  docker-build-all       Build all three GHCR images for linux/amd64.' \
+	  'Kubernetes targets:' \
+	  '  kustomize-render-base  Render anchors for inspection only; do not apply directly.' \
+	  '  kustomize-validate     Validate base, production, and immutable-image rendering.' \
+	  '  cluster-render         Validate public digests and render the nip.io base.' \
+	  '  cluster-deploy         Validate public digests, render, then apply the nip.io base.' \
+	  '  cluster-bootstrap      Install dependencies/secrets, deploy, and print cluster info.' \
+	  '' \
+	  'cluster-render/deploy/bootstrap require:' \
+	  '  LLM_PROXY_IMAGE=ghcr.io/mmjsmohit/llm-proxy@sha256:<64 lowercase hex>' \
+	  '  SANDBOX_ROUTER_IMAGE=ghcr.io/mmjsmohit/sandbox-router@sha256:<64 lowercase hex>' \
+	  '  REACT_AGENT_RUNNER_IMAGE=ghcr.io/mmjsmohit/react-agent-runner@sha256:<64 lowercase hex>'
+
+kustomize-render-base:
+	@$(KUSTOMIZE) deployments/k8s
+
+kustomize-render-production:
+	@$(KUSTOMIZE) deployments/k8s/production
+
+# Render both trees and verify the standard and custom SandboxTemplate image
+# anchors can be rewritten to immutable public GHCR digests.
+# Production domain/ACME placeholders are allowlist-rendered at deployment.
+kustomize-validate:
+	@set -eu; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	$(KUSTOMIZE) deployments/k8s > "$$tmp/base.yaml"; \
+	$(KUSTOMIZE) deployments/k8s/base > "$$tmp/base-direct.yaml"; \
+	cmp -s "$$tmp/base.yaml" "$$tmp/base-direct.yaml"; \
+	$(KUSTOMIZE) deployments/k8s/production > "$$tmp/production.yaml"; \
+	grep -q 'type: LoadBalancer' "$$tmp/base.yaml"; \
+	! grep -q 'name: ROUTER_DOMAIN' "$$tmp/base.yaml"; \
+	grep -q 'image: mmjsmohit/llm-proxy:seed-required' "$$tmp/base.yaml"; \
+	grep -q 'image: mmjsmohit/sandbox-router:seed-required' "$$tmp/base.yaml"; \
+	grep -q 'image: mmjsmohit/react-agent-runner:seed-required' "$$tmp/base.yaml"; \
+	grep -q 'type: ClusterIP' "$$tmp/production.yaml"; \
+	grep -q 'name: ROUTER_DOMAIN' "$$tmp/production.yaml"; \
+	! grep -Eq 'imagePullSecrets:|:latest(["[:space:]]|$$)' "$$tmp/base.yaml" "$$tmp/production.yaml"; \
+	cp -R deployments/k8s "$$tmp/transform"; \
+	printf '%s\n' \
+	  'images:' \
+	  '  - name: mmjsmohit/llm-proxy' \
+	  '    newName: ghcr.io/mmjsmohit/llm-proxy' \
+	  '    digest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' \
+	  '  - name: mmjsmohit/sandbox-router' \
+	  '    newName: ghcr.io/mmjsmohit/sandbox-router' \
+	  '    digest: sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' \
+	  '  - name: mmjsmohit/react-agent-runner' \
+	  '    newName: ghcr.io/mmjsmohit/react-agent-runner' \
+	  '    digest: sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc' \
+	  >> "$$tmp/transform/production/kustomization.yaml"; \
+	$(KUSTOMIZE) "$$tmp/transform/production" > "$$tmp/transformed.yaml"; \
+	grep -q 'ghcr.io/mmjsmohit/llm-proxy@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' "$$tmp/transformed.yaml"; \
+	grep -q 'ghcr.io/mmjsmohit/sandbox-router@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' "$$tmp/transformed.yaml"; \
+	grep -q 'ghcr.io/mmjsmohit/react-agent-runner@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc' "$$tmp/transformed.yaml"; \
+	! grep -q 'seed-required' "$$tmp/transformed.yaml"; \
+	printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$$1" >> "$$MOCK_INSPECT_LOG"' > "$$tmp/mock-inspect"; \
+	chmod +x "$$tmp/mock-inspect"; \
+	if $(MAKE) --no-print-directory cluster-render \
+	    IMAGE_INSPECT="$$tmp/mock-inspect" CLUSTER_RENDER_OUTPUT="$$tmp/missing.yaml" \
+	    >"$$tmp/missing.log" 2>&1; then \
+		printf 'ERROR: cluster-render accepted missing image inputs.\n' >&2; exit 1; \
+	fi; \
+	grep -q 'LLM_PROXY_IMAGE is required' "$$tmp/missing.log"; \
+	MOCK_INSPECT_LOG="$$tmp/inspect.log" $(MAKE) --no-print-directory cluster-render \
+	  IMAGE_INSPECT="$$tmp/mock-inspect" CLUSTER_RENDER_OUTPUT="$$tmp/cluster.yaml" \
+	  LLM_PROXY_IMAGE=ghcr.io/mmjsmohit/llm-proxy@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+	  SANDBOX_ROUTER_IMAGE=ghcr.io/mmjsmohit/sandbox-router@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb \
+	  REACT_AGENT_RUNNER_IMAGE=ghcr.io/mmjsmohit/react-agent-runner@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc; \
+	test "$$(wc -l < "$$tmp/inspect.log")" -eq 3; \
+	test "$$(grep -c '^ *image: ghcr.io/mmjsmohit/.*@sha256:' "$$tmp/cluster.yaml")" -eq 3; \
+	! grep -q 'seed-required' "$$tmp/cluster.yaml"
 
 # ---------------------------------------------------------------------------
 # Cluster bootstrap (IP agnostic — nothing here is pinned to a specific
@@ -49,7 +143,7 @@ docker-build-all: docker-build-be-secondary docker-build-router docker-build-llm
 # to select the target cluster; kubectl picks it up automatically.
 #
 # The deployment namespace is "default", hardcoded on purpose: every manifest
-# in deployments/k8s/ sets `namespace: default`, and sandbox-template.yaml
+# in deployments/k8s/base sets `namespace: default`, and sandbox-template.yaml
 # resolves the proxy via llm-proxy-svc.default.svc.cluster.local. A namespace
 # override would only move the Secret and leave the workloads behind, so there
 # is no knob for it.
@@ -60,7 +154,7 @@ AGENT_SANDBOX_VERSION ?= v0.5.0
 AGENT_SANDBOX_RELEASE_URL = https://github.com/kubernetes-sigs/agent-sandbox/releases/download/$(AGENT_SANDBOX_VERSION)
 # Namespace created by the upstream agent-sandbox manifest.
 AGENT_SANDBOX_NAMESPACE = agent-sandbox-system
-# Must match deployments/k8s/sandbox-router.yaml (Service name and port).
+# Must match deployments/k8s/base/sandbox-router.yaml (Service name and port).
 ROUTER_SVC = sandbox-router-svc
 ROUTER_PORT = 8080
 
@@ -68,15 +162,6 @@ ROUTER_PORT = 8080
 # by lowercasing and turning "_" into "-" (LLM_API_KEY -> llm-api-key), so this
 # list is the single source of truth for both the guard and the manifest.
 SECRET_ENV = LLM_API_KEY R2_BUCKET R2_REGION R2_ENDPOINT R2_ACCESS_KEY R2_SECRET_KEY
-
-# python-sandbox-template.yaml is deliberately excluded: it still contains
-# unresolved ${SANDBOX_NAMESPACE} / ${SANDBOX_TEMPLATE_NAME} placeholders and
-# would be rejected by the API server as-is.
-K8S_MANIFESTS = \
-	deployments/k8s/llm-proxy.yaml \
-	deployments/k8s/sandbox-template.yaml \
-	deployments/k8s/sandbox-warm-pool.yaml \
-	deployments/k8s/sandbox-router.yaml
 
 cluster-install-agent-sandbox:
 	kubectl apply --server-side -f $(AGENT_SANDBOX_RELEASE_URL)/manifest.yaml
@@ -116,8 +201,62 @@ cluster-secrets:
 		done; \
 	} | kubectl apply -f -
 
+# Validate exact package names/digests, prove each reference resolves with a
+# clean anonymous Docker config, then render replacements into a temporary
+# Kustomize tree. Checked-in seed-required anchors are never applied.
+cluster-render:
+	@set -eu; \
+	tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	check_ref() { \
+		label=$$1; ref=$$2; expected=$$3; \
+		if [ -z "$$ref" ]; then \
+			printf 'ERROR: %s is required; see `make help`.\n' "$$label" >&2; exit 1; \
+		fi; \
+		case "$$ref" in "$$expected"@sha256:*) ;; \
+			*) printf 'ERROR: %s must be %s@sha256:<64 lowercase hex>.\n' "$$label" "$$expected" >&2; exit 1 ;; \
+		esac; \
+		digest=$${ref#"$$expected"@sha256:}; \
+		if [ $${#digest} -ne 64 ]; then \
+			printf 'ERROR: %s digest must contain exactly 64 hex characters.\n' "$$label" >&2; exit 1; \
+		fi; \
+		case "$$digest" in *[!0-9a-f]*) \
+			printf 'ERROR: %s digest must use lowercase hexadecimal.\n' "$$label" >&2; exit 1 ;; \
+		esac; \
+		if ! DOCKER_CONFIG="$$tmp/docker-anonymous" $(IMAGE_INSPECT) "$$ref" >/dev/null; then \
+			printf 'ERROR: %s does not resolve anonymously; publish it publicly before deployment.\n' "$$label" >&2; exit 1; \
+		fi; \
+	}; \
+	mkdir -p "$$tmp/docker-anonymous"; \
+	check_ref LLM_PROXY_IMAGE "$$LLM_PROXY_IMAGE" ghcr.io/mmjsmohit/llm-proxy; \
+	check_ref SANDBOX_ROUTER_IMAGE "$$SANDBOX_ROUTER_IMAGE" ghcr.io/mmjsmohit/sandbox-router; \
+	check_ref REACT_AGENT_RUNNER_IMAGE "$$REACT_AGENT_RUNNER_IMAGE" ghcr.io/mmjsmohit/react-agent-runner; \
+	cp -R deployments/k8s "$$tmp/k8s"; \
+	printf '%s\n' \
+	  'images:' \
+	  '  - name: mmjsmohit/llm-proxy' \
+	  "    newName: $${LLM_PROXY_IMAGE%@sha256:*}" \
+	  "    digest: sha256:$${LLM_PROXY_IMAGE##*@sha256:}" \
+	  '  - name: mmjsmohit/sandbox-router' \
+	  "    newName: $${SANDBOX_ROUTER_IMAGE%@sha256:*}" \
+	  "    digest: sha256:$${SANDBOX_ROUTER_IMAGE##*@sha256:}" \
+	  '  - name: mmjsmohit/react-agent-runner' \
+	  "    newName: $${REACT_AGENT_RUNNER_IMAGE%@sha256:*}" \
+	  "    digest: sha256:$${REACT_AGENT_RUNNER_IMAGE##*@sha256:}" \
+	  >> "$$tmp/k8s/kustomization.yaml"; \
+	$(KUSTOMIZE) "$$tmp/k8s" > "$$tmp/rendered.yaml"; \
+	if grep -q 'seed-required' "$$tmp/rendered.yaml"; then \
+		printf 'ERROR: image replacement anchors remain in cluster render.\n' >&2; exit 1; \
+	fi; \
+	if [ -n "$$CLUSTER_RENDER_OUTPUT" ]; then \
+		cp "$$tmp/rendered.yaml" "$$CLUSTER_RENDER_OUTPUT"; \
+	else \
+		cat "$$tmp/rendered.yaml"; \
+	fi
+
 cluster-deploy:
-	kubectl apply $(foreach m,$(K8S_MANIFESTS),-f $(m))
+	@set -eu; tmp=$$(mktemp); trap 'rm -f "$$tmp"' EXIT; \
+	$(MAKE) --no-print-directory cluster-render CLUSTER_RENDER_OUTPUT="$$tmp"; \
+	kubectl apply -f "$$tmp"
 
 # Only .ingress[0].ip is read: nip.io encodes an IPv4 address, so a
 # hostname-only LoadBalancer (.ingress[0].hostname, as some clouds return)
@@ -140,7 +279,16 @@ cluster-info:
 	printf 'Sandbox Router LoadBalancer IP: %s\n\nexport GATEWAY_URL="http://%s:%s"\nexport NEXT_PUBLIC_ROUTER_DOMAIN="%s.nip.io:%s"\n' \
 		"$$ip" "$$ip" "$(ROUTER_PORT)" "$$ip" "$(ROUTER_PORT)"
 
-cluster-bootstrap: cluster-install-agent-sandbox cluster-secrets cluster-deploy cluster-info
+# Render and verify images before any cluster or Secret mutation, then execute
+# bootstrap stages sequentially with the already validated manifest.
+cluster-bootstrap:
+	@set -eu; tmp=$$(mktemp); trap 'rm -f "$$tmp"' EXIT; \
+	$(MAKE) --no-print-directory cluster-render CLUSTER_RENDER_OUTPUT="$$tmp"; \
+	$(MAKE) --no-print-directory cluster-install-agent-sandbox; \
+	$(MAKE) --no-print-directory cluster-secrets; \
+	kubectl apply -f "$$tmp"; \
+	$(MAKE) --no-print-directory cluster-info
 
-.PHONY: docker-build-be-secondary docker-build-router docker-build-llm-proxy docker-build-all
-.PHONY: cluster-install-agent-sandbox cluster-secrets cluster-deploy cluster-info cluster-bootstrap
+.PHONY: help docker-build-be-secondary docker-build-router docker-build-llm-proxy docker-build-all
+.PHONY: kustomize-render-base kustomize-render-production kustomize-validate
+.PHONY: cluster-install-agent-sandbox cluster-secrets cluster-render cluster-deploy cluster-info cluster-bootstrap

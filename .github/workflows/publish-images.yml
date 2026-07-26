@@ -1,0 +1,166 @@
+name: Publish immutable images
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions: {}
+
+jobs:
+  resolve-ref:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.ref.outputs.resolved_commit }}
+      sha_tag: ${{ steps.ref.outputs.sha_tag }}
+      release_tag: ${{ steps.ref.outputs.release_tag }}
+      mode: ${{ steps.mode.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: ref
+        env:
+          EVENT_REF: ${{ github.ref }}
+          EVENT_SHA: ${{ github.sha }}
+          EVENT_NAME: ${{ github.ref_name }}
+        run: |
+          set -Eeuo pipefail
+          if [[ "$EVENT_REF" == refs/heads/main ]]; then input=$EVENT_SHA; else input=$EVENT_NAME; fi
+          .github/scripts/verify-ref.sh "$input"
+      - id: mode
+        env:
+          EVENT_REF: ${{ github.ref }}
+        run: |
+          set -Eeuo pipefail
+          if [[ "$EVENT_REF" == refs/heads/main ]]; then printf 'mode=sha\n'; else printf 'mode=release\n'; fi >>"$GITHUB_OUTPUT"
+
+  verify:
+    needs: resolve-ref
+    uses: ./.github/workflows/_verify-commit.yml
+    permissions:
+      contents: read
+    with:
+      sha: ${{ needs.resolve-ref.outputs.commit }}
+      build_images: false
+
+  publish:
+    needs: [resolve-ref, verify]
+    if: needs.verify.outputs.verified_sha == needs.resolve-ref.outputs.commit
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publish-images-sha-${{ needs.verify.outputs.verified_sha }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.verified_sha }}
+          fetch-depth: 0
+      - uses: docker/setup-buildx-action@v3
+      - uses: imjasonh/setup-crane@v0.4
+      # v0.2.6 is pinned to Aqua's post-incident verified immutable commit.
+      - uses: aquasecurity/setup-trivy@3fb12ec12f41e471780db15c232d5dd185dcb514
+        with:
+          version: v0.71.2
+          cache: true
+      - name: Install OCI copy client
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends skopeo
+      - name: Authenticate with ephemeral repository token
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: llm
+        name: Reconcile llm-proxy
+        env:
+          GHCR_OWNER: mmjsmohit
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MODE: ${{ needs.resolve-ref.outputs.mode }}
+          COMMIT: ${{ needs.resolve-ref.outputs.commit }}
+          RELEASE_TAG: ${{ needs.resolve-ref.outputs.release_tag }}
+        run: .github/scripts/publish-immutable.sh "$MODE" llm-proxy "$COMMIT" "$RELEASE_TAG"
+      - if: needs.resolve-ref.outputs.mode == 'sha' && steps.llm.outputs.pushed == 'true'
+        name: Attest llm-proxy parent index
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ghcr.io/mmjsmohit/llm-proxy
+          subject-digest: ${{ steps.llm.outputs.digest }}
+          push-to-registry: true
+      - id: router
+        name: Reconcile sandbox-router
+        env:
+          GHCR_OWNER: mmjsmohit
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MODE: ${{ needs.resolve-ref.outputs.mode }}
+          COMMIT: ${{ needs.resolve-ref.outputs.commit }}
+          RELEASE_TAG: ${{ needs.resolve-ref.outputs.release_tag }}
+        run: .github/scripts/publish-immutable.sh "$MODE" sandbox-router "$COMMIT" "$RELEASE_TAG"
+      - if: needs.resolve-ref.outputs.mode == 'sha' && steps.router.outputs.pushed == 'true'
+        name: Attest sandbox-router parent index
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ghcr.io/mmjsmohit/sandbox-router
+          subject-digest: ${{ steps.router.outputs.digest }}
+          push-to-registry: true
+      - id: runner
+        name: Reconcile react-agent-runner
+        env:
+          GHCR_OWNER: mmjsmohit
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MODE: ${{ needs.resolve-ref.outputs.mode }}
+          COMMIT: ${{ needs.resolve-ref.outputs.commit }}
+          RELEASE_TAG: ${{ needs.resolve-ref.outputs.release_tag }}
+        run: .github/scripts/publish-immutable.sh "$MODE" react-agent-runner "$COMMIT" "$RELEASE_TAG"
+      - if: needs.resolve-ref.outputs.mode == 'sha' && steps.runner.outputs.pushed == 'true'
+        name: Attest react-agent-runner parent index
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ghcr.io/mmjsmohit/react-agent-runner
+          subject-digest: ${{ steps.runner.outputs.digest }}
+          push-to-registry: true
+      - name: Verify all attestations and authenticated image contracts
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RESOLVED_COMMIT: ${{ needs.resolve-ref.outputs.commit }}
+          TAG: ${{ needs.resolve-ref.outputs.mode == 'release' && needs.resolve-ref.outputs.release_tag || needs.resolve-ref.outputs.sha_tag }}
+        run: |
+          set -Eeuo pipefail
+          .github/scripts/verify-image-attestations.sh \
+            "ghcr.io/mmjsmohit/llm-proxy@${{ steps.llm.outputs.digest }}" \
+            "ghcr.io/mmjsmohit/sandbox-router@${{ steps.router.outputs.digest }}" \
+            "ghcr.io/mmjsmohit/react-agent-runner@${{ steps.runner.outputs.digest }}"
+          REGISTRY_ACCESS=authenticated .github/scripts/resolve-image-digests.sh "$RESOLVED_COMMIT" "$TAG"
+      - name: Visibility gate and separate anonymous pull proof
+        env:
+          RESOLVED_COMMIT: ${{ needs.resolve-ref.outputs.commit }}
+          TAG: ${{ needs.resolve-ref.outputs.mode == 'release' && needs.resolve-ref.outputs.release_tag || needs.resolve-ref.outputs.sha_tag }}
+        run: |
+          set -Eeuo pipefail
+          docker logout ghcr.io >/dev/null 2>&1 || true
+          rm -rf "$HOME/.docker"
+          anon=$(mktemp -d "$RUNNER_TEMP/anonymous.XXXXXX")
+          printf '{"auths":{}}\n' >"$anon/config.json"
+          if ! DOCKER_CONFIG="$anon" .github/scripts/resolve-image-digests.sh "$RESOLVED_COMMIT" "$TAG"; then
+            printf 'All three GHCR packages must be public. Make newly created packages public, then rerun; existing attested SHA images will no-op.\n' >&2
+            exit 1
+          fi
+          for item in \
+            'llm-proxy ${{ steps.llm.outputs.digest }}' \
+            'sandbox-router ${{ steps.router.outputs.digest }}' \
+            'react-agent-runner ${{ steps.runner.outputs.digest }}'; do
+            read -r image digest <<<"$item"
+            DOCKER_CONFIG="$anon" crane pull --platform linux/amd64 "ghcr.io/mmjsmohit/$image@$digest" "$RUNNER_TEMP/$image.tar"
+            rm -f "$RUNNER_TEMP/$image.tar"
+          done
+          rm -rf "$anon"

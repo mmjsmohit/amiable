@@ -1,0 +1,14 @@
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: router-tls
+  namespace: default
+spec:
+  secretName: router-tls
+  issuerRef:
+    name: letsencrypt-cloudflare
+    kind: ClusterIssuer
+  dnsNames:
+    - "${ROUTER_DOMAIN}"
+    - "*.5000.${ROUTER_DOMAIN}"
+    - "*.3000.${ROUTER_DOMAIN}"
