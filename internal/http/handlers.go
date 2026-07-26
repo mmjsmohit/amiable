@@ -81,10 +81,6 @@ type Handlers struct {
 	// another user's project.
 	bindSigner *bindauth.Signer
 
-	// now is the clock used for claim names and session timestamps. Tests
-	// override it; nil means time.Now.
-	now func() time.Time
-
 	// cleanupWG tracks in-flight orphaned-claim deletions, which run detached
 	// from the request that triggered them (see releaseClaim).
 	//
@@ -292,6 +288,26 @@ func (h *Handlers) GetProject(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(project)
 }
 
+// assertProjectOwner reports whether userID owns projectID, writing the
+// rejection itself when not.
+//
+// Both binding entry points need this: the project ID decides which workspace a
+// sandbox rehydrates from S3, so naming somebody else's project must not get you
+// a sandbox serving their files. A project that does not exist is reported as
+// missing rather than forbidden, since it is not somebody else's to protect.
+func (h *Handlers) assertProjectOwner(ctx context.Context, w http.ResponseWriter, projectID, userID string) bool {
+	project, err := h.store.Queries.FindProjectByID(ctx, projectID)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "project not found")
+		return false
+	}
+	if project.UserID != userID {
+		writeJSONError(w, http.StatusForbidden, "forbidden")
+		return false
+	}
+	return true
+}
+
 // POST /api/sessions - Claims a sandbox from the warm pool
 func (h *Handlers) CreateSession(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -328,16 +344,7 @@ func (h *Handlers) CreateSession(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	projectID := req.ProjectID
 
-	// The project ID decides which workspace the sandbox rehydrates from S3, so
-	// it has to be one this user owns — otherwise any authenticated user could
-	// name somebody else's project and get a sandbox serving their files.
-	project, err := h.store.Queries.FindProjectByID(ctx, projectID)
-	if err != nil {
-		writeJSONError(w, http.StatusNotFound, "project not found")
-		return
-	}
-	if project.UserID != userID {
-		writeJSONError(w, http.StatusForbidden, "forbidden")
+	if !h.assertProjectOwner(ctx, w, projectID, userID) {
 		return
 	}
 
@@ -485,17 +492,9 @@ func (h *Handlers) RetryWorkspace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Same ownership rule as CreateSession: the bind decides which project's
-	// workspace this sandbox rehydrates from S3, so the caller has to own it.
-	// Checking the session's project (not a client-supplied one) means a retry
-	// can never re-point a sandbox at a different project.
-	project, err := h.store.Queries.FindProjectByID(r.Context(), projectID)
-	if err != nil {
-		writeJSONError(w, http.StatusNotFound, "project not found")
-		return
-	}
-	if project.UserID != userID {
-		writeJSONError(w, http.StatusForbidden, "forbidden")
+	// The project checked here is the session's, not a client-supplied one, so a
+	// retry can never re-point a sandbox at a different project.
+	if !h.assertProjectOwner(r.Context(), w, projectID, userID) {
 		return
 	}
 
@@ -513,7 +512,7 @@ func (h *Handlers) RetryWorkspace(w http.ResponseWriter, r *http.Request) {
 	// The sandbox stays in this session; only its bootstrap was restarted.
 	h.sessionsMu.Lock()
 	if s, ok := h.sessions[req.SessionID]; ok {
-		s.LastHeartbeat = h.clock()
+		s.LastHeartbeat = time.Now()
 		s.Status = "running"
 	}
 	h.sessionsMu.Unlock()
@@ -608,12 +607,12 @@ func (h *Handlers) provisionSession(ctx context.Context, projectID string) (*Ses
 	}
 
 	session := &Session{
-		ID:            fmt.Sprintf("sess-%d", h.clock().UnixNano()),
+		ID:            fmt.Sprintf("sess-%d", time.Now().UnixNano()),
 		ProjectID:     projectID,
 		SandboxID:     sandboxName,
 		ClaimName:     claimName,
 		Namespace:     h.config.Namespace,
-		LastHeartbeat: h.clock(),
+		LastHeartbeat: time.Now(),
 		Status:        "running",
 	}
 
@@ -624,10 +623,10 @@ func (h *Handlers) provisionSession(ctx context.Context, projectID string) (*Ses
 	return session, nil
 }
 
-// claimCleanupTimeout bounds one attempt at releasing an orphaned claim.
-const claimCleanupTimeout = 20 * time.Second
-
 const (
+	// claimCleanupTimeout bounds one attempt at releasing an orphaned claim.
+	claimCleanupTimeout = 20 * time.Second
+
 	// claimCleanupAttempts is how many times releasing a claim is attempted
 	// before giving up and logging loudly. A leaked claim permanently removes a
 	// member from the warm pool, so it is worth more than one try.
@@ -636,14 +635,6 @@ const (
 	// claimCleanupRetryDelay is the pause between cleanup attempts.
 	claimCleanupRetryDelay = 2 * time.Second
 )
-
-// clock returns the current time, honouring a test override.
-func (h *Handlers) clock() time.Time {
-	if h.now != nil {
-		return h.now()
-	}
-	return time.Now()
-}
 
 // releaseClaim deletes a claim that could not be turned into a usable session.
 //

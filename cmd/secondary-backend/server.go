@@ -471,13 +471,7 @@ func (s *agentServer) handleBindProject(w http.ResponseWriter, r *http.Request) 
 	//
 	// (This relies on the router being the only ingress to port 5000, which the
 	// template's managed NetworkPolicies enforce.)
-	routed := bindauth.Request{
-		Method:    r.Method,
-		Path:      r.URL.Path,
-		SandboxID: r.Header.Get("X-Sandbox-ID"),
-		Namespace: r.Header.Get("X-Sandbox-Namespace"),
-		Port:      r.Header.Get("X-Sandbox-Port"),
-	}
+	routed := bindauth.RequestFromHTTP(r)
 	if routed.SandboxID == "" {
 		slog.Warn("rejected bind request that was not routed by X-Sandbox-ID", "remoteAddr", r.RemoteAddr)
 		writeJSONError(w, http.StatusBadRequest, "bind requests must be routed with the X-Sandbox-ID header")

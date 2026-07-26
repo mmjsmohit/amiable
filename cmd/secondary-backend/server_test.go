@@ -487,7 +487,7 @@ func TestBindRequiresValidSignature(t *testing.T) {
 		// captured a legitimate bind must not be able to retarget it.
 		signed := `{"project_id":"proj-legit"}`
 		req := newBindRequest(body)
-		ts, sig, err := bindauth.NewSigner(testBindSecret).Sign(bindRequestFor(req), []byte(signed), time.Now())
+		ts, sig, err := bindauth.NewSigner(testBindSecret).Sign(bindauth.RequestFromHTTP(req), []byte(signed), time.Now())
 		if err != nil {
 			t.Fatalf("Sign: %v", err)
 		}
@@ -515,7 +515,7 @@ func TestBindRequiresValidSignature(t *testing.T) {
 			t.Run(header, func(t *testing.T) {
 				srv, rec := testServer(t, nil)
 				req := newBindRequest(body)
-				ts, sig, err := bindauth.NewSigner(testBindSecret).Sign(bindRequestFor(req), []byte(body), time.Now())
+				ts, sig, err := bindauth.NewSigner(testBindSecret).Sign(bindauth.RequestFromHTTP(req), []byte(body), time.Now())
 				if err != nil {
 					t.Fatalf("Sign: %v", err)
 				}
@@ -547,7 +547,7 @@ func TestBindRequiresValidSignature(t *testing.T) {
 		srv, rec := testServer(t, nil)
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/project", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
-		ts, sig, err := bindauth.NewSigner(testBindSecret).Sign(bindRequestFor(req), []byte(body), time.Now())
+		ts, sig, err := bindauth.NewSigner(testBindSecret).Sign(bindauth.RequestFromHTTP(req), []byte(body), time.Now())
 		if err != nil {
 			t.Fatalf("Sign: %v", err)
 		}
@@ -918,7 +918,7 @@ func postSignedBind(t *testing.T, h http.Handler, body, secret string, at time.T
 	t.Helper()
 	req := newBindRequest(body)
 	if secret != "" {
-		ts, sig, err := bindauth.NewSigner(secret).Sign(bindRequestFor(req), []byte(body), at)
+		ts, sig, err := bindauth.NewSigner(secret).Sign(bindauth.RequestFromHTTP(req), []byte(body), at)
 		if err != nil {
 			t.Fatalf("failed to sign test bind request: %v", err)
 		}
@@ -937,22 +937,10 @@ func postSignedBind(t *testing.T, h http.Handler, body, secret string, at time.T
 func newBindRequest(body string) *http.Request {
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/project", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Sandbox-ID", testSandboxID)
-	req.Header.Set("X-Sandbox-Namespace", "default")
-	req.Header.Set("X-Sandbox-Port", "5000")
+	req.Header.Set(bindauth.SandboxIDHeader, testSandboxID)
+	req.Header.Set(bindauth.SandboxNamespaceHeader, "default")
+	req.Header.Set(bindauth.SandboxPortHeader, "5000")
 	return req
-}
-
-// bindRequestFor mirrors the routing fields the agent verifies against, so a
-// test signs exactly what the request carries.
-func bindRequestFor(req *http.Request) bindauth.Request {
-	return bindauth.Request{
-		Method:    req.Method,
-		Path:      req.URL.Path,
-		SandboxID: req.Header.Get("X-Sandbox-ID"),
-		Namespace: req.Header.Get("X-Sandbox-Namespace"),
-		Port:      req.Header.Get("X-Sandbox-Port"),
-	}
 }
 
 func get(t *testing.T, h http.Handler, path string) *httptest.ResponseRecorder {

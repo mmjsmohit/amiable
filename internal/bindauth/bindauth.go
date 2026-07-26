@@ -35,6 +35,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/http"
 	"strconv"
 	"time"
 )
@@ -48,6 +49,14 @@ const (
 	// Deliberately not Authorization: the Sandbox Router deletes that header
 	// before proxying to the sandbox.
 	SignatureHeader = "X-Amiable-Bind-Signature"
+
+	// SandboxIDHeader, SandboxNamespaceHeader and SandboxPortHeader are the
+	// Sandbox Router's routing triple, which the signature covers (see
+	// Request). They are named here so the signing side and the verifying side
+	// cannot drift on which headers they read.
+	SandboxIDHeader        = "X-Sandbox-ID"
+	SandboxNamespaceHeader = "X-Sandbox-Namespace"
+	SandboxPortHeader      = "X-Sandbox-Port"
 
 	// SchemeVersion is the first field of the canonical signing input, so the
 	// scheme can be changed without a signature computed under the old rules
@@ -102,6 +111,22 @@ type Request struct {
 	SandboxID string
 	Namespace string
 	Port      string
+}
+
+// RequestFromHTTP extracts the signed fields from an HTTP request, so a signer
+// and a verifier cannot disagree about which parts of the wire request the
+// signature covers: both derive the Request from the same headers here rather
+// than each assembling it by hand.
+//
+// The caller must set the routing headers before signing.
+func RequestFromHTTP(r *http.Request) Request {
+	return Request{
+		Method:    r.Method,
+		Path:      r.URL.Path,
+		SandboxID: r.Header.Get(SandboxIDHeader),
+		Namespace: r.Header.Get(SandboxNamespaceHeader),
+		Port:      r.Header.Get(SandboxPortHeader),
+	}
 }
 
 // Signer produces signatures for outgoing bind requests.

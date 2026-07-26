@@ -235,9 +235,7 @@ func (h *Handlers) reconcileBinding(sandboxName string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("X-Sandbox-ID", sandboxName)
-	req.Header.Set("X-Sandbox-Namespace", h.config.Namespace)
-	req.Header.Set("X-Sandbox-Port", sandboxAgentPort)
+	h.routeToSandbox(req, sandboxName)
 
 	resp, err := h.bindClient.Do(req)
 	if err != nil {
@@ -300,9 +298,7 @@ func (h *Handlers) doBindRequest(ctx context.Context, base, sandboxName string, 
 		return fmt.Errorf("failed to build bind request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Sandbox-ID", sandboxName)
-	req.Header.Set("X-Sandbox-Namespace", h.config.Namespace)
-	req.Header.Set("X-Sandbox-Port", sandboxAgentPort)
+	h.routeToSandbox(req, sandboxName)
 
 	// Authenticate the bind. The signature covers the routing triple above as
 	// well as the method, path and body, so a captured request cannot be
@@ -310,13 +306,7 @@ func (h *Handlers) doBindRequest(ctx context.Context, base, sandboxName string, 
 	// those headers). It is re-computed per attempt so a retry carries a fresh
 	// timestamp instead of aging out of the verifier's window. Note it cannot go
 	// in the Authorization header: the router strips that before proxying.
-	timestamp, signature, err := h.bindSigner.Sign(bindauth.Request{
-		Method:    http.MethodPost,
-		Path:      bindPath,
-		SandboxID: sandboxName,
-		Namespace: h.config.Namespace,
-		Port:      sandboxAgentPort,
-	}, payload, time.Now())
+	timestamp, signature, err := h.bindSigner.Sign(bindauth.RequestFromHTTP(req), payload, time.Now())
 	if err != nil {
 		return fmt.Errorf("failed to sign bind request: %w", err)
 	}
@@ -343,6 +333,15 @@ func (h *Handlers) doBindRequest(ctx context.Context, base, sandboxName string, 
 		body:      strings.TrimSpace(string(body)),
 		fromAgent: isAgentResponse(resp),
 	}
+}
+
+// routeToSandbox sets the Sandbox Router's routing triple, which is how a
+// request reaches one specific sandbox's agent API. The bind signature covers
+// these headers, so they must be in place before the request is signed.
+func (h *Handlers) routeToSandbox(req *http.Request, sandboxName string) {
+	req.Header.Set(bindauth.SandboxIDHeader, sandboxName)
+	req.Header.Set(bindauth.SandboxNamespaceHeader, h.config.Namespace)
+	req.Header.Set(bindauth.SandboxPortHeader, sandboxAgentPort)
 }
 
 // isAgentResponse reports whether a response was produced by the sandbox agent

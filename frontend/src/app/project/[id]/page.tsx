@@ -396,21 +396,19 @@ export default function ProjectWorkspace() {
     setTerminalOutput((prev) => prev + text);
   };
 
-  // fetchFiles loads the file tree, returning whether the sandbox workspace was
-  // serviceable (a 503 means it is still bootstrapping, so callers may retry).
-  const fetchFiles = async (): Promise<boolean> => {
-    if (!sandboxApiUrl) return false;
+  // fetchFiles loads the file tree. Callers only reach it once /api/v1/status
+  // reports the workspace ready, so a failure here needs no retry signal: the
+  // poller in the session effect owns "not serviceable yet".
+  const fetchFiles = async () => {
+    if (!sandboxApiUrl) return;
     try {
       const response = await fetch(`${sandboxApiUrl}/api/v1/files`);
       if (response.ok) {
         const data = await response.json();
         setFiles(data || []);
-        return true;
       }
-      return false;
     } catch (err) {
       console.error("Failed to fetch files", err);
-      return false;
     }
   };
 

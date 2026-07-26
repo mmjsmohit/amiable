@@ -96,7 +96,6 @@ type bindRecorder struct {
 	method    string
 	path      string
 	headers   http.Header
-	rawBody   []byte
 	body      map[string]string
 	verified  bool
 	verifyErr error
@@ -105,9 +104,6 @@ type bindRecorder struct {
 	// sandbox claims it is bound to when the primary backend asks after an
 	// ambiguous bind. "" means unbound.
 	reconcileProject string
-
-	// reconcileCalls counts the reconcile probes.
-	reconcileCalls atomic.Int32
 }
 
 // snapshot returns the last recorded request.
@@ -130,7 +126,6 @@ func newBindServer(t *testing.T, status int) (*httptest.Server, *bindRecorder) {
 		// GET is the reconcile probe the primary backend uses to resolve an
 		// ambiguous bind, not a bind attempt; answer it separately.
 		if r.Method == http.MethodGet {
-			rec.reconcileCalls.Add(1)
 			rec.mu.Lock()
 			project := rec.reconcileProject
 			rec.mu.Unlock()
@@ -147,17 +142,10 @@ func newBindServer(t *testing.T, status int) (*httptest.Server, *bindRecorder) {
 		rec.method = r.Method
 		rec.path = r.URL.Path
 		rec.headers = r.Header.Clone()
-		rec.rawBody = body
 		rec.body = nil
 		_ = json.Unmarshal(body, &rec.body)
 		rec.verifyErr = verifier.Verify(
-			bindauth.Request{
-				Method:    r.Method,
-				Path:      r.URL.Path,
-				SandboxID: r.Header.Get("X-Sandbox-ID"),
-				Namespace: r.Header.Get("X-Sandbox-Namespace"),
-				Port:      r.Header.Get("X-Sandbox-Port"),
-			},
+			bindauth.RequestFromHTTP(r),
 			r.Header.Get(bindauth.TimestampHeader),
 			r.Header.Get(bindauth.SignatureHeader),
 			body,
@@ -850,14 +838,7 @@ func TestBindSignsEveryAttemptFreshly(t *testing.T) {
 		ts := r.Header.Get(bindauth.TimestampHeader)
 
 		// Every attempt, including the retries, must carry a valid signature.
-		routed := bindauth.Request{
-			Method:    r.Method,
-			Path:      r.URL.Path,
-			SandboxID: r.Header.Get("X-Sandbox-ID"),
-			Namespace: r.Header.Get("X-Sandbox-Namespace"),
-			Port:      r.Header.Get("X-Sandbox-Port"),
-		}
-		if err := verifier.Verify(routed, ts, r.Header.Get(bindauth.SignatureHeader), body, time.Now()); err != nil {
+		if err := verifier.Verify(bindauth.RequestFromHTTP(r), ts, r.Header.Get(bindauth.SignatureHeader), body, time.Now()); err != nil {
 			t.Errorf("attempt %d was not correctly signed: %v", calls.Load()+1, err)
 		}
 		mu.Lock()
