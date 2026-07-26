@@ -39,9 +39,10 @@ type ToolFunction struct {
 }
 
 type ToolCall struct {
-	ID       string `json:"id"`
-	Type     string `json:"type"` // "function"
-	Function struct {
+	ID               string `json:"id"`
+	Type             string `json:"type"` // "function"
+	ThoughtSignature string `json:"thought_signature,omitempty"`
+	Function         struct {
 		Name      string `json:"name"`
 		Arguments string `json:"arguments"` // JSON-encoded arguments
 		Id        string `json:"id,omitempty"`
@@ -49,6 +50,6 @@ type ToolCall struct {
 }
 
 type ChatResponse struct {
-	Content   string     `json:"content"`   // Text response (may be empty if tool_calls present)
+	Content   string     `json:"content"`    // Text response (may be empty if tool_calls present)
 	ToolCalls []ToolCall `json:"tool_calls"` // Tool calls to execute (may be empty)
 }

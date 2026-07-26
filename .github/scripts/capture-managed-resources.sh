@@ -6,6 +6,7 @@ resources=(
   'deployment default llm-proxy-deployment' 'service default llm-proxy-svc'
   'deployment default sandbox-router-deployment' 'service default sandbox-router-svc'
   'sandboxtemplate default react-agent-template' 'sandboxwarmpool default react-agent-warm-pool'
+  'networkpolicy default amiable-react-agent-network-policy'
   'ingress default sandbox-router' 'certificate default router-tls'
   'secret default router-tls' 'clusterissuer _cluster letsencrypt-cloudflare'
   'secret cert-manager letsencrypt-cloudflare-account-key'

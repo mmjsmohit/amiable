@@ -3,9 +3,12 @@ kind: SandboxTemplate
 metadata:
   name: react-agent-template
   namespace: default
+  labels:
+    app.kubernetes.io/name: react-agent-template
 spec:
-  # Automatically generate NetworkPolicies restricting ingress traffic only to the Sandbox Router
-  networkPolicyManagement: Managed
+  # Amiable owns one standalone NetworkPolicy selected by an explicit Pod label.
+  # Disable agent-sandbox's generated policy so there is one authoritative rule set.
+  networkPolicyManagement: Unmanaged
   # Claims MAY inject environment variables, but Amiable's own claims deliberately
   # do not. In agent-sandbox v0.5.0 a SandboxClaim carrying spec.env (or
   # spec.volumeClaimTemplates) makes the controller bypass warm-pool adoption and
@@ -37,7 +40,17 @@ spec:
             storage: 5Gi
 
   podTemplate:
+    metadata:
+      # agent-sandbox v0.5.0's shared managed NetworkPolicy selects a reserved
+      # template-hash label that is present on Sandbox CRs but missing from the
+      # generated Pods. Keep an Amiable-owned label on the actual Pod template
+      # so sandbox-networkpolicy.yaml reliably selects every sandbox Pod.
+      labels:
+        app.kubernetes.io/name: amiable-react-agent
     spec:
+      # agent-sandbox v0.5.0 otherwise rewrites an omitted policy to None with
+      # public resolvers, which cannot resolve in-cluster Services.
+      dnsPolicy: ClusterFirst
       terminationGracePeriodSeconds: 60
       containers:
         - name: react-agent

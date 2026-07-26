@@ -5,6 +5,7 @@ resources:
   - llm-proxy.yaml
   - sandbox-router.yaml
   - sandbox-template.yaml
+  - sandbox-networkpolicy.yaml
   - sandbox-warm-pool.yaml
 
 # SandboxTemplate embeds its Pod image outside the built-in workload schema.

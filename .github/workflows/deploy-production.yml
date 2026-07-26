@@ -154,7 +154,7 @@ jobs:
         env: {KUBECONFIG: '${{ steps.kube.outputs.kubeconfig }}'}
         run: kubectl get deployments,sandboxes,sandboxclaims,sandboxwarmpools,ingresses,certificates,orders,challenges -A -o wide || true
       - if: always()
-        run: rm -rf "$RUNNER_TEMP/kubeconfig" "$RUNNER_TEMP"/*secret* "$RUNNER_TEMP/managed-resources" "$RUNNER_TEMP"/*previous.json "$RUNNER_TEMP/production-rendered.yaml"
+        run: rm -rf "$RUNNER_TEMP/kubeconfig" "$RUNNER_TEMP"/*secret* "$RUNNER_TEMP/managed-resources" "$RUNNER_TEMP"/*previous.json "$RUNNER_TEMP/production-rendered.yaml" "$RUNNER_TEMP/production-sandbox-template.json" "$RUNNER_TEMP/production-sandbox-networkpolicy.json"
       - if: success()
         env: {SUMMARY: '${{ steps.rollout.outputs.summary_file }}'}
         run: |

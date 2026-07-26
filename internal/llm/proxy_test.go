@@ -24,8 +24,11 @@ func TestProxyPassThroughRequest(t *testing.T) {
 	defer srv.Close()
 
 	p := NewProxyProvider(srv.URL, "project-42")
+	toolCall := ToolCall{ID: "call-1", Type: "function", ThoughtSignature: "exact-request-signature"}
+	toolCall.Function.Name = "read_file"
+	toolCall.Function.Arguments = `{"path":"a.txt"}`
 	req := ChatRequest{
-		Messages: []Message{{Role: "user", Content: "hello"}},
+		Messages: []Message{{Role: "assistant", ToolCalls: []ToolCall{toolCall}}},
 	}
 	_, err := p.ChatCompletion(context.Background(), req)
 	if err != nil {
@@ -38,7 +41,7 @@ func TestProxyPassThroughRequest(t *testing.T) {
 	if capturedProjectHeader != "project-42" {
 		t.Errorf("X-Project-ID header = %q, want %q", capturedProjectHeader, "project-42")
 	}
-	if len(capturedBody.Messages) != 1 || capturedBody.Messages[0].Content != "hello" {
+	if len(capturedBody.Messages) != 1 || len(capturedBody.Messages[0].ToolCalls) != 1 || capturedBody.Messages[0].ToolCalls[0].ThoughtSignature != "exact-request-signature" {
 		t.Errorf("unexpected request body: %+v", capturedBody)
 	}
 }
@@ -49,7 +52,7 @@ func TestProxyPassThroughResponse(t *testing.T) {
 		json.NewEncoder(w).Encode(ChatResponse{
 			Content: "42",
 			ToolCalls: []ToolCall{
-				{ID: "1", Type: "function"},
+				{ID: "1", Type: "function", ThoughtSignature: "exact-response-signature"},
 			},
 		})
 	}))
@@ -67,6 +70,8 @@ func TestProxyPassThroughResponse(t *testing.T) {
 	}
 	if len(resp.ToolCalls) != 1 {
 		t.Errorf("expected 1 tool call, got %d", len(resp.ToolCalls))
+	} else if resp.ToolCalls[0].ThoughtSignature != "exact-response-signature" {
+		t.Errorf("ThoughtSignature = %q", resp.ToolCalls[0].ThoughtSignature)
 	}
 }
 

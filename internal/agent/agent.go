@@ -33,7 +33,31 @@ func RunAgent(
 	registry *Registry,
 	wsServer *ws.Server,
 ) (string, error) {
-	queries := agentdb.New(db)
+	return RunAgentWithOptions(ctx, projectID, userPrompt, db, provider, registry, wsServer, RunOptions{})
+}
+
+// RunOptions controls whether an agent request participates in persistent,
+// tool-enabled workspace state. Stateless requests still traverse the real LLM
+// provider but cannot mutate the workspace or accumulate conversation history.
+type RunOptions struct {
+	Stateless bool
+}
+
+func RunAgentWithOptions(
+	ctx context.Context,
+	projectID string,
+	userPrompt string,
+	db *sql.DB,
+	provider llm.Provider,
+	registry *Registry,
+	wsServer *ws.Server,
+	options RunOptions,
+) (string, error) {
+	if options.Stateless {
+		return runStateless(ctx, userPrompt, provider, wsServer)
+	}
+	var queries *agentdb.Queries
+	queries = agentdb.New(db)
 
 	// 1. Broadcast thinking status
 	broadcastStatus(wsServer, "thinking", "Analyzing requirements...")
@@ -69,12 +93,14 @@ func RunAgent(
 		if entry.Type == "TOOL_CALL" {
 			if entry.From == "ASSISTANT" {
 				tc := llm.ToolCall{}
-				tc.ID = entry.ID
-				tc.Type = "function"
-				if entry.ToolCall != nil {
-					tc.Function.Name = *entry.ToolCall
+				if json.Unmarshal([]byte(entry.Contents), &tc) != nil || tc.Function.Name == "" {
+					tc.ID = entry.ID
+					tc.Type = "function"
+					if entry.ToolCall != nil {
+						tc.Function.Name = *entry.ToolCall
+					}
+					tc.Function.Arguments = entry.Contents
 				}
-				tc.Function.Arguments = entry.Contents
 				msg.ToolCalls = []llm.ToolCall{tc}
 			} else {
 				// Tool response
@@ -93,13 +119,8 @@ func RunAgent(
 	// 4. Save new user message to local SQLite
 	userMsgID := uuid.New().String()
 	_, err = queries.CreateConversationEntry(ctx, agentdb.CreateConversationEntryParams{
-		ID:        userMsgID,
-		ProjectID: projectID,
-		Type:      "TEXT_MESSAGE",
-		From:      "USER",
-		Contents:  userPrompt,
-		Hidden:    0,
-		CreatedAt: time.Now(),
+		ID: userMsgID, ProjectID: projectID, Type: "TEXT_MESSAGE", From: "USER",
+		Contents: userPrompt, Hidden: 0, CreatedAt: time.Now(),
 	})
 	if err != nil {
 		slog.Error("failed to save user message to SQLite", "error", err)
@@ -118,8 +139,8 @@ func RunAgent(
 	for i := 0; i < maxIterations; i++ {
 		req := llm.ChatRequest{
 			Messages: messages,
-			Tools:    mapToolsToLLM(registry.GetTools()),
 		}
+		req.Tools = mapToolsToLLM(registry.GetTools())
 
 		broadcastStatus(wsServer, "thinking", "Analyzing workspace and planning edits...")
 		resp, err := provider.ChatCompletion(ctx, req)
@@ -132,11 +153,18 @@ func RunAgent(
 		assistantMsgID := uuid.New().String()
 		var toolCallsJSON string
 		var toolCallName *string
+		if len(resp.ToolCalls) == 0 {
+			finalContent = resp.Content
+		}
 
 		if len(resp.ToolCalls) > 0 {
 			tc := resp.ToolCalls[0]
 			toolCallName = &tc.Function.Name
-			toolCallsJSON = tc.Function.Arguments
+			encoded, marshalErr := json.Marshal(tc)
+			if marshalErr != nil {
+				return "", fmt.Errorf("marshal tool call: %w", marshalErr)
+			}
+			toolCallsJSON = string(encoded)
 
 			// Save the tool call assistant entry
 			_, err = queries.CreateConversationEntry(ctx, agentdb.CreateConversationEntryParams{
@@ -153,7 +181,6 @@ func RunAgent(
 				slog.Error("failed to save tool call to SQLite", "error", err)
 			}
 		} else {
-			finalContent = resp.Content
 			// Save the final text message
 			_, err = queries.CreateConversationEntry(ctx, agentdb.CreateConversationEntryParams{
 				ID:        assistantMsgID,
@@ -221,6 +248,22 @@ func RunAgent(
 
 	broadcastStatus(wsServer, "complete", "Finished workspace updates.")
 	return finalContent, nil
+}
+
+func runStateless(ctx context.Context, userPrompt string, provider llm.Provider, wsServer *ws.Server) (string, error) {
+	broadcastStatus(wsServer, "thinking", "Checking model connectivity...")
+	resp, err := provider.ChatCompletion(ctx, llm.ChatRequest{Messages: []llm.Message{
+		{Role: "system", Content: "You are a connectivity-check assistant. Reply directly in plain text. Do not call or describe tools."},
+		{Role: "user", Content: userPrompt},
+	}})
+	if err != nil {
+		return "", err
+	}
+	if len(resp.ToolCalls) != 0 {
+		return "", fmt.Errorf("stateless completion unexpectedly requested a tool")
+	}
+	broadcastStatus(wsServer, "complete", "Model connectivity check complete.")
+	return resp.Content, nil
 }
 
 func broadcastStatus(s *ws.Server, status, detail string) {
