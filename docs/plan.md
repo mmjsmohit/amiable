@@ -931,12 +931,13 @@ When a sandbox pod starts, the Secondary Backend must initialize the workspace b
 **Sub-step 4.1.1**: Create [`internal/agent/bootstrap.go`](file:///Users/mohittiwari/Dev/amiable/internal/agent/bootstrap.go):
 
 The startup sequence:
-1. Read `PROJECT_ID` from environment (injected by the Primary Backend via `SandboxClaim` env vars).
+1. Learn the project ID. In production the sandbox starts as an *unbound* warm-pool member and is told its project by `POST /api/v1/project` (the Primary Backend calls it through the Sandbox Router right after its claim adopts the sandbox); that bind call is what triggers the rest of this sequence. `PROJECT_ID` in the environment is still honoured for local/dev runs and binds at startup. It is deliberately *not* injected via `SandboxClaim` env vars — a claim with `spec.env` makes agent-sandbox v0.5.0 bypass warm-pool adoption and cold-create a Sandbox plus a new PVC.
 2. Check if a project tarball exists in S3/R2 at `s3://<bucket>/projects/<project-id>/workspace.tar.gz`.
 3. **If tarball exists** (returning user): Download and extract it to `/workspace`. This restores all source code, `node_modules` cache, and the local SQLite conversation database.
 4. **If no tarball** (new project): Run `npm create vite@latest . -- --template react-ts` to scaffold a fresh React+TypeScript project, then run `npm install`.
 5. Start the Vite dev server in the background: `npm run dev -- --host 0.0.0.0 --port 3000`.
-6. Start the HTTP API server on port 5000.
+
+The HTTP API server on port 5000 starts *before* all of the above, and `/healthz` + `/readyz` report 200 as soon as it is listening. Pod readiness must not wait for a bootstrapped workspace: a warm-pool Sandbox has to be Ready before a `SandboxClaim` can adopt it. Workspace serviceability is a separate signal (`/workspacez`, plus a 503 with `Retry-After` from every workspace-backed endpoint) so the router still cannot serve a half-bootstrapped workspace.
 
 ### 4.2 Agent Tool System
 

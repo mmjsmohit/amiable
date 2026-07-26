@@ -161,7 +161,7 @@ ROUTER_PORT = 8080
 # Environment variables read by cluster-secrets. Each name maps to a Secret key
 # by lowercasing and turning "_" into "-" (LLM_API_KEY -> llm-api-key), so this
 # list is the single source of truth for both the guard and the manifest.
-SECRET_ENV = LLM_API_KEY R2_BUCKET R2_REGION R2_ENDPOINT R2_ACCESS_KEY R2_SECRET_KEY
+SECRET_ENV = LLM_API_KEY R2_BUCKET R2_REGION R2_ENDPOINT R2_ACCESS_KEY R2_SECRET_KEY SANDBOX_BIND_SECRET
 
 cluster-install-agent-sandbox:
 	kubectl apply --server-side -f $(AGENT_SANDBOX_RELEASE_URL)/manifest.yaml

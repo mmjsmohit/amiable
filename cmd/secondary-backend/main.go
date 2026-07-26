@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"log"
 	"log/slog"
@@ -12,7 +11,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -48,26 +46,29 @@ type bootstrapResult struct {
 func main() {
 	slog.Info("Starting Secondary Backend...")
 
-	// ready gates /healthz and /readyz. It stays false until bootstrap has
-	// fully succeeded, so the Sandbox Router (and the kubelet readiness probe)
-	// will not send preview or agent traffic to a sandbox whose Vite dev server
-	// and workspace are not up yet. Only ever set to true, and only by the
-	// bootstrap goroutine below.
-	var ready atomic.Bool
-
-	// resources is written once by the bootstrap goroutine and read by request
-	// handlers and the teardown path, so it must be accessed atomically. A nil
-	// value means bootstrap has not completed.
-	var resources atomic.Pointer[bootstrapResult]
-
-	// 1. Read configuration
+	// 1. Read configuration.
+	//
+	// PROJECT_ID is optional. In production the sandbox starts as an unbound
+	// warm-pool member and is told its project later via
+	// POST /api/v1/project (see server.go). PROJECT_ID remains supported for
+	// local/dev runs and docker-compose style flows, where it simply binds the
+	// project immediately at startup.
 	projectID := os.Getenv("PROJECT_ID")
-	if projectID == "" {
-		projectID = "default-project"
-	}
 	workspaceDir := os.Getenv("WORKSPACE_DIR")
 	if workspaceDir == "" {
 		workspaceDir = "/workspace"
+	}
+
+	// SANDBOX_BIND_SECRET is the shared secret the primary backend signs bind
+	// requests with (injected from the amiable-secrets Secret by the
+	// SandboxTemplate — deliberately NOT via SandboxClaim.Spec.Env, which would
+	// make the controller bypass warm-pool adoption). Unset means every remote
+	// bind is rejected: this endpoint sits behind the unauthenticated Sandbox
+	// Router, so failing closed is the only safe default.
+	bindSecret := os.Getenv("SANDBOX_BIND_SECRET")
+	if bindSecret == "" {
+		slog.Warn("SANDBOX_BIND_SECRET is not set; POST /api/v1/project will reject every request. " +
+			"Set it (or use PROJECT_ID for local runs) to enable project binding.")
 	}
 
 	llmProviderName := os.Getenv("LLM_PROVIDER")
@@ -112,149 +113,55 @@ func main() {
 		}
 	}
 
-	// 3. Bootstrap the workspace and open its SQLite database in the background.
-	// This is deliberately asynchronous: an S3 rehydrate plus npm install can
-	// take minutes, and the HTTP server must already be listening so that
-	// /healthz can answer 503 (not connection-refused) for the whole window.
-	bootCtx, bootCancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer bootCancel()
-
-	bootDone := make(chan struct{})
-	go func() {
-		defer close(bootDone)
-
-		res, err := bootstrapWorkspace(bootCtx, projectID, workspaceDir, s3Client)
-		if err != nil {
-			// Deliberately not fatal: the pod stays up and keeps reporting
-			// NOT READY so the router routes around it and an operator can
-			// inspect the logs, rather than crash-looping.
-			slog.Error("Failed to bootstrap workspace; sandbox will stay NOT READY", "error", err)
-			return
-		}
-
-		resources.Store(res)
-		ready.Store(true)
-		slog.Info("Bootstrap complete, sandbox is ready to serve traffic", "projectId", projectID)
-	}()
-
-	// 4. Initialize WebSockets Server
+	// 3. Initialize WebSockets Server
 	wsServer := ws.NewServer()
 	wsCtx, wsCancel := context.WithCancel(context.Background())
 	defer wsCancel()
 	go wsServer.Start(wsCtx)
 
-	// 5. Initialize Tool Registry
+	// 4. Initialize Tool Registry
 	registry := agent.NewRegistry(workspaceDir, wsServer)
 
-	// 6. Initialize LLM Provider Client
-	provider, err := llm.NewProvider(llmProviderName, llmAPIKey, llmModel, llmProxyURL, projectID)
-	if err != nil {
-		log.Fatalf("failed to create LLM provider: %v", err)
+	// 5. Build the agent server. It starts unbound: no project, no workspace,
+	// no Vite dev server. Bootstrap is triggered by a bind, not by process
+	// start, so a warm-pool sandbox can pass its readiness probe (and therefore
+	// be adopted by a SandboxClaim) before it knows which project it serves.
+	bootstrapCtx, bootstrapCancel := context.WithCancel(context.Background())
+	defer bootstrapCancel()
+
+	srv := newAgentServer(
+		bootstrapCtx,
+		bindSecret,
+		wsServer,
+		registry,
+		func(pid string) (llm.Provider, error) {
+			return llm.NewProvider(llmProviderName, llmAPIKey, llmModel, llmProxyURL, pid)
+		},
+		func(ctx context.Context, pid string) (*bootstrapResult, error) {
+			return bootstrapWorkspace(ctx, pid, workspaceDir, s3Client)
+		},
+		func(pid string) func() {
+			return startPeriodicSync(workspaceDir, pid, s3Client)
+		},
+	)
+
+	// 6. Local/dev shortcut: bind immediately when PROJECT_ID is set, which
+	// reproduces the pre-bind behaviour of running this binary standalone.
+	if projectID != "" {
+		if _, err := srv.Bind(projectID); err != nil {
+			log.Fatalf("failed to bind PROJECT_ID %q: %v", projectID, err)
+		}
+		slog.Info("Bound project from PROJECT_ID environment variable", "projectId", projectID)
+	} else {
+		slog.Info("No PROJECT_ID set; waiting for POST /api/v1/project to bind a project")
 	}
 
-	// 7. Register Routes
-	mux := http.NewServeMux()
-
-	// POST /api/v1/conversation -> Execute Agent Loop
-	mux.HandleFunc("POST /api/v1/conversation", func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Prompt string `json:"prompt"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
-			return
-		}
-		if req.Prompt == "" {
-			http.Error(w, `{"error":"prompt is required"}`, http.StatusBadRequest)
-			return
-		}
-
-		res := resources.Load()
-		if res == nil {
-			// Bootstrap has not finished, so the workspace and its conversation
-			// database do not exist yet.
-			w.Header().Set("Retry-After", "5")
-			http.Error(w, `{"error":"sandbox is still bootstrapping"}`, http.StatusServiceUnavailable)
-			return
-		}
-
-		slog.Info("Running agent loop", "prompt", req.Prompt)
-		response, err := agent.RunAgent(r.Context(), projectID, req.Prompt, res.db, provider, registry, wsServer)
-		if err != nil {
-			slog.Error("Agent execution failed", "error", err)
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusInternalServerError)
-			json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
-			return
-		}
-
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]string{
-			"response": response,
-		})
-	})
-
-	// GET /api/v1/files -> List file tree
-	mux.HandleFunc("GET /api/v1/files", func(w http.ResponseWriter, r *http.Request) {
-		tool, err := registry.Execute(r.Context(), "list_files", json.RawMessage("{}"))
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(tool))
-	})
-
-	// GET /api/v1/files/{path...} -> Read file
-	mux.HandleFunc("GET /api/v1/files/{path...}", func(w http.ResponseWriter, r *http.Request) {
-		filePath := r.PathValue("path")
-		args, _ := json.Marshal(map[string]string{"path": filePath})
-		content, err := registry.Execute(r.Context(), "read_file", args)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusNotFound)
-			return
-		}
-		w.Header().Set("Content-Type", "text/plain")
-		w.Write([]byte(content))
-	})
-
-	// GET /api/v1/ws -> Upgrade WebSockets
-	mux.HandleFunc("GET /api/v1/ws", wsServer.HandleConnection)
-
-	// POST /api/v1/heartbeat -> Local heartbeat placeholder
-	mux.HandleFunc("POST /api/v1/heartbeat", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{"status":"ok"}`))
-	})
-
-	// GET /api/v1/status -> Uptime and status
-	mux.HandleFunc("GET /api/v1/status", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"project_id": projectID,
-			"uptime":     time.Now().Unix(),
-		})
-	})
-
-	// GET /healthz -> readiness-gated health check.
-	//
-	// This intentionally reports 503 until bootstrap succeeds. The Sandbox
-	// Router and the kubelet readiness probe both use it to decide whether the
-	// sandbox can take traffic, and a bare 200 here caused requests to be
-	// routed to a pod whose Vite dev server was not listening yet (surfacing as
-	// a 502 through the router).
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		writeReadiness(w, ready.Load())
-	})
-
-	// GET /readyz -> same signal as /healthz, under the conventional name.
-	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
-		writeReadiness(w, ready.Load())
-	})
-
+	// 7. Serve. The HTTP server must be listening immediately so /healthz and
+	// /readyz answer 200 (the pod is up) and the workspace-backed endpoints
+	// answer 503 rather than connection-refused while unbound or bootstrapping.
 	server := &http.Server{
 		Addr:    ":5000",
-		Handler: mux,
+		Handler: srv.routes(),
 	}
 
 	shutdownSig := make(chan os.Signal, 1)
@@ -267,16 +174,9 @@ func main() {
 		}
 	}()
 
-	// 8. Start periodic S3 safety sync (every 5 minutes) to protect against
-	// pod crashes / OOM kills / node evictions that bypass graceful teardown.
-	syncStop := startPeriodicSync(workspaceDir, projectID, s3Client)
-
 	// Block until a signal is received
 	sig := <-shutdownSig
 	slog.Info("Received shutdown signal", "signal", sig)
-
-	// Stop the periodic sync goroutine before final S3 upload.
-	syncStop()
 
 	// Graceful teardown (default 30 seconds timeout)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -286,26 +186,10 @@ func main() {
 		slog.Error("Server forced to shutdown", "error", err)
 	}
 
-	// Stop an in-flight bootstrap and wait for the goroutine to return, so it
-	// cannot start Vite or write to the workspace during teardown.
-	bootCancel()
-	<-bootDone
-
-	if res := resources.Load(); res != nil {
-		// Kill Vite dev server if running
-		if res.vite != nil && res.vite.Process != nil {
-			slog.Info("Terminating Vite dev server process...")
-			if err := res.vite.Process.Signal(syscall.SIGTERM); err != nil {
-				res.vite.Process.Kill()
-			}
-		}
-
-		// Close the SQLite handle before the workspace is tarred up, so the
-		// backup captures a fully flushed database file.
-		if err := res.db.Close(); err != nil {
-			slog.Error("failed to close conversation database", "error", err)
-		}
-	}
+	// Stop an in-flight bootstrap before tearing resources down, so it cannot
+	// start Vite or write to the workspace during teardown.
+	bootstrapCancel()
+	boundProject, backup := srv.Shutdown()
 
 	// Backup workspace to S3
 	// NOTE: Conversation history (SQLite conversations.db) is preserved inside
@@ -313,9 +197,9 @@ func main() {
 	// suspend/resume cycles. Conversation data is NOT synced to Postgres yet.
 	// TODO(phase-9): Add POST /api/v1/projects/{id}/conversations/sync endpoint
 	// for production-grade conversation visibility from the Primary Backend.
-	if s3Client != nil {
-		slog.Info("Uploading workspace backup to S3/R2...", "projectId", projectID)
-		syncWorkspace(s3Client, projectID, workspaceDir)
+	if s3Client != nil && backup {
+		slog.Info("Uploading workspace backup to S3/R2...", "projectId", boundProject)
+		syncWorkspace(s3Client, boundProject, workspaceDir)
 	}
 
 	slog.Info("Secondary Backend exited cleanly.")
@@ -348,7 +232,7 @@ func bootstrapWorkspace(ctx context.Context, projectID, workspaceDir string, s3C
 	// that directory.
 	// agent.Bootstrap has already started Vite by this point, and it is not tied
 	// to ctx, so any failure below must tear it down rather than leak a dev
-	// server into a sandbox that will never report ready.
+	// server into a sandbox whose workspace will never report ready.
 	killVite := func() {
 		if cmdVite == nil || cmdVite.Process == nil {
 			return
@@ -379,20 +263,6 @@ func bootstrapWorkspace(ctx context.Context, projectID, workspaceDir string, s3C
 	slog.Info("SQLite database initialized successfully", "path", dbPath)
 
 	return &bootstrapResult{db: db, vite: cmdVite}, nil
-}
-
-// writeReadiness renders the shared response body used by /healthz and /readyz:
-// 200 once bootstrap has completed, 503 with a Retry-After hint while it is
-// still in progress (or has failed).
-func writeReadiness(w http.ResponseWriter, ready bool) {
-	if !ready {
-		w.Header().Set("Retry-After", "5")
-		w.WriteHeader(http.StatusServiceUnavailable)
-		w.Write([]byte("BOOTSTRAPPING"))
-		return
-	}
-	w.WriteHeader(http.StatusOK)
-	w.Write([]byte("OK"))
 }
 
 const (

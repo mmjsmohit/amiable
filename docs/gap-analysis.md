@@ -102,7 +102,9 @@ Line 368 accesses `project?.Title` which resolves to `undefined`. The dashboard 
 
 **Critical consequence**: Since S3 workspace backups are keyed by project ID (`s3://bucket/projects/<project-id>/workspace.tar.gz`), **all projects share the same backup key** `projects/default-project/workspace.tar.gz`. The last sandbox to shut down overwrites the workspace backup for all projects.
 
-**Fix**: Pass `PROJECT_ID` as an environment variable when calling `sandboxClient.CreateSandbox`. The SandboxTemplate's `envVarsInjectionPolicy: Allowed` permits this. The SDK's `CreateSandbox` method or the `SandboxClaim` spec should support env var injection.
+**Fix (superseded)**: The original fix injected `PROJECT_ID` via `SandboxClaim.Spec.Env`. That worked, but in agent-sandbox v0.5.0 a claim carrying `spec.env` (or `spec.volumeClaimTemplates`) makes the SandboxClaim controller *bypass warm-pool adoption* and cold-create a Sandbox, which also provisions a brand new PVC per project. The warm pool became dead code and every project creation depended on a new block-storage volume being available (it eventually exhausted the Linode active-services quota and turned `POST /api/v1/projects` into a 500).
+
+**Current fix**: Claims are bare (no `Env`, no `VolumeClaimTemplates`), so an already-warm Sandbox with an already-bound volume is adopted. The Primary Backend then hands the adopted sandbox its project over HTTP through the Sandbox Router (`POST /api/v1/project` with `X-Sandbox-ID` / `X-Sandbox-Namespace` / `X-Sandbox-Port` headers), and that bind call is what triggers the workspace bootstrap. `PROJECT_ID` in the environment is still honoured as a local/dev shortcut that binds at startup.
 
 ---
 

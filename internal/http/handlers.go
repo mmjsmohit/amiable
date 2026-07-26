@@ -10,11 +10,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/mmjsmohit/amiable/internal/auth"
+	"github.com/mmjsmohit/amiable/internal/bindauth"
 	"github.com/mmjsmohit/amiable/internal/config"
 	"github.com/mmjsmohit/amiable/internal/database"
 	sqlcgen "github.com/mmjsmohit/amiable/internal/database/sqlc"
 	"github.com/mmjsmohit/amiable/internal/s3"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
@@ -33,14 +36,61 @@ type Session struct {
 	Status        string    `json:"status"` // "running", "suspended"
 }
 
+// sandboxAttacher attaches to the Sandbox a claim adopted and releases claims
+// again. It is an interface so the claim-cleanup contract of provisionSession
+// can be unit tested without a cluster.
+type sandboxAttacher interface {
+	// AttachSandbox resolves a claim to the name of the Sandbox it adopted.
+	AttachSandbox(ctx context.Context, claimName, namespace string) (string, error)
+	DeleteClaim(ctx context.Context, claimName, namespace string) error
+}
+
+// sdkAttacher adapts *sandbox.Client to sandboxAttacher.
+type sdkAttacher struct {
+	client *sandbox.Client
+}
+
+func (a sdkAttacher) AttachSandbox(ctx context.Context, claimName, namespace string) (string, error) {
+	sb, err := a.client.GetSandbox(ctx, claimName, namespace)
+	if err != nil {
+		return "", err
+	}
+	return sb.SandboxName(), nil
+}
+
+func (a sdkAttacher) DeleteClaim(ctx context.Context, claimName, namespace string) error {
+	return a.client.DeleteSandbox(ctx, claimName, namespace)
+}
+
 type Handlers struct {
-	store         *database.Store
-	config        *config.Config
-	k8sClient     client.Client
-	sandboxClient *sandbox.Client
-	s3Client      *s3.Client
-	sessions      map[string]*Session
-	sessionsMu    sync.RWMutex
+	store      *database.Store
+	config     *config.Config
+	k8sClient  client.Client
+	attacher   sandboxAttacher
+	s3Client   *s3.Client
+	sessions   map[string]*Session
+	sessionsMu sync.RWMutex
+
+	// bindClient issues the project-bind call to a claimed sandbox through the
+	// Sandbox Router. Tests override it.
+	bindClient *http.Client
+
+	// bindSigner signs project-bind requests so the sandbox can authenticate
+	// them. The Sandbox Router is a public, unauthenticated proxy, so an
+	// unsigned bind would let anyone who guesses a warm sandbox name point it at
+	// another user's project.
+	bindSigner *bindauth.Signer
+
+	// cleanupWG tracks in-flight orphaned-claim deletions, which run detached
+	// from the request that triggered them (see releaseClaim).
+	//
+	// cleanupMu guards cleanupClosed, which is set once WaitForClaimCleanup
+	// starts waiting. After that no new cleanup may be registered: WaitGroup.Add
+	// concurrent with Wait is a data race, and a forced HTTP shutdown can leave a
+	// handler running long enough to try.
+	cleanupMu     sync.Mutex
+	cleanupClosed bool
+	cleanupWG     sync.WaitGroup
 }
 
 func NewHandlers(
@@ -50,14 +100,21 @@ func NewHandlers(
 	sandboxClient *sandbox.Client,
 	s3Client *s3.Client,
 ) *Handlers {
-	return &Handlers{
-		store:         store,
-		config:        cfg,
-		k8sClient:     k8sClient,
-		sandboxClient: sandboxClient,
-		s3Client:      s3Client,
-		sessions:      make(map[string]*Session),
+	h := &Handlers{
+		store:      store,
+		config:     cfg,
+		k8sClient:  k8sClient,
+		s3Client:   s3Client,
+		sessions:   make(map[string]*Session),
+		bindClient: &http.Client{Timeout: bindTimeout},
+		bindSigner: bindauth.NewSigner(cfg.SandboxBindSecret),
 	}
+	// A nil SDK client means sandbox provisioning is disabled (local mode), so
+	// leave the interface nil rather than wrapping a typed nil.
+	if sandboxClient != nil {
+		h.attacher = sdkAttacher{client: sandboxClient}
+	}
+	return h
 }
 
 func (h *Handlers) SignUp(w http.ResponseWriter, r *http.Request) {
@@ -176,7 +233,7 @@ func (h *Handlers) CreateProject(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 2. Claim a sandbox from the warm pool and create session mapping if client exists
-	if h.sandboxClient != nil {
+	if h.attacher != nil {
 		session, err := h.provisionSession(r.Context(), project.ID)
 		if err != nil {
 			slog.Error("failed to provision sandbox", "projectId", project.ID, "error", err)
@@ -231,6 +288,26 @@ func (h *Handlers) GetProject(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(project)
 }
 
+// assertProjectOwner reports whether userID owns projectID, writing the
+// rejection itself when not.
+//
+// Both binding entry points need this: the project ID decides which workspace a
+// sandbox rehydrates from S3, so naming somebody else's project must not get you
+// a sandbox serving their files. A project that does not exist is reported as
+// missing rather than forbidden, since it is not somebody else's to protect.
+func (h *Handlers) assertProjectOwner(ctx context.Context, w http.ResponseWriter, projectID, userID string) bool {
+	project, err := h.store.Queries.FindProjectByID(ctx, projectID)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "project not found")
+		return false
+	}
+	if project.UserID != userID {
+		writeJSONError(w, http.StatusForbidden, "forbidden")
+		return false
+	}
+	return true
+}
+
 // POST /api/sessions - Claims a sandbox from the warm pool
 func (h *Handlers) CreateSession(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -238,20 +315,37 @@ func (h *Handlers) CreateSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if h.sandboxClient == nil {
+	if h.attacher == nil {
 		http.Error(w, `{"error":"sandbox client not initialized"}`, http.StatusInternalServerError)
+		return
+	}
+
+	userID, err := auth.GetUserIDFromContext(r.Context())
+	if err != nil {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 
 	var req struct {
 		ProjectID string `json:"project_id"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req) // ignore error for backwards compatibility
+	// A malformed or project-less body used to fall back to "default-project".
+	// That silently pointed every such session at one shared S3 key, so the last
+	// sandbox to shut down clobbered the others' workspaces. Reject instead.
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if req.ProjectID == "" {
+		writeJSONError(w, http.StatusBadRequest, "project_id is required")
+		return
+	}
 
 	ctx := r.Context()
 	projectID := req.ProjectID
-	if projectID == "" {
-		projectID = "default-project"
+
+	if !h.assertProjectOwner(ctx, w, projectID, userID) {
+		return
 	}
 
 	session, err := h.provisionSession(ctx, projectID)
@@ -344,6 +438,98 @@ func (h *Handlers) ResumeSession(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte(`{"status":"resumed"}`))
 }
 
+// RetryWorkspace implements POST /api/sessions/retry-workspace: reissue the
+// signed bind to the sandbox a session already holds, so a terminally failed
+// workspace bootstrap can be retried.
+//
+// This is the recovery action the sandbox's "failed" state advertises. Without
+// it that state was a dead end: the sandbox keeps its project reservation on
+// purpose (so a half-built workspace can only ever be finished for the project it
+// already belongs to), and only a repeat bind for the SAME project re-enters
+// Rebind and restarts bootstrap. Reloading the page does not do that — it resumes
+// the cached session, which only flips the Sandbox operating mode — so a failed
+// bootstrap used to hold a warm pool member with no way out.
+//
+// It deliberately does NOT allocate a different sandbox. Doing so would abandon
+// the failed claim (leaking a pool member) and would move the project to a
+// sandbox whose volume does not already hold its partial workspace, discarding
+// the same-project volume-safety property the retained reservation buys.
+func (h *Handlers) RetryWorkspace(w http.ResponseWriter, r *http.Request) {
+	if h.attacher == nil {
+		writeJSONError(w, http.StatusInternalServerError, "sandbox client not initialized")
+		return
+	}
+
+	userID, err := auth.GetUserIDFromContext(r.Context())
+	if err != nil {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	var req struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if req.SessionID == "" {
+		writeJSONError(w, http.StatusBadRequest, "session_id is required")
+		return
+	}
+
+	h.sessionsMu.RLock()
+	session, exists := h.sessions[req.SessionID]
+	var projectID, sandboxID string
+	if exists {
+		projectID = session.ProjectID
+		sandboxID = session.SandboxID
+	}
+	h.sessionsMu.RUnlock()
+
+	if !exists {
+		writeJSONError(w, http.StatusNotFound, "session not found")
+		return
+	}
+
+	// The project checked here is the session's, not a client-supplied one, so a
+	// retry can never re-point a sandbox at a different project.
+	if !h.assertProjectOwner(r.Context(), w, projectID, userID) {
+		return
+	}
+
+	// Re-send the same signed bind. The sandbox routes a repeat bind for the
+	// project it is already reserved for into Rebind, which restarts bootstrap
+	// after a terminal failure and is a no-op while one is already running or
+	// finished — so this is safe to call regardless of what the sandbox is doing.
+	if _, err := h.bindProjectToSandbox(r.Context(), sandboxID, projectID); err != nil {
+		slog.Error("failed to reissue bind for workspace retry",
+			"session", req.SessionID, "sandbox", sandboxID, "projectId", projectID, "error", err)
+		writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("failed to retry workspace bootstrap: %s", err.Error()))
+		return
+	}
+
+	// The sandbox stays in this session; only its bootstrap was restarted.
+	h.sessionsMu.Lock()
+	if s, ok := h.sessions[req.SessionID]; ok {
+		s.LastHeartbeat = time.Now()
+		s.Status = "running"
+	}
+	h.sessionsMu.Unlock()
+
+	slog.Info("reissued bind to retry workspace bootstrap",
+		"session", req.SessionID, "sandbox", sandboxID, "projectId", projectID)
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusAccepted)
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"status":     "retrying",
+		"session_id": req.SessionID,
+		"sandbox_id": sandboxID,
+		"project_id": projectID,
+	})
+}
+
 // Helper to patch the Sandbox operatingMode
 func (h *Handlers) SetSandboxOperatingMode(
 	ctx context.Context,
@@ -375,32 +561,56 @@ func writeJSONError(w http.ResponseWriter, status int, msg string) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
 }
 
-// provisionSession claims a sandbox from the warm pool with PROJECT_ID
-// injected, registers the resulting session, and returns it. If the sandbox
-// handle cannot be obtained, the orphaned claim is cleaned up best-effort.
+// provisionSession claims a sandbox from the warm pool, hands it the project ID
+// over HTTP, registers the resulting session, and returns it. If either the
+// sandbox handle cannot be obtained or the project cannot be bound, the
+// orphaned claim is cleaned up best-effort so it does not leak.
+//
+// It deliberately does not wait for the sandbox's workspace bootstrap (S3
+// rehydrate / npm install / Vite), which can take minutes: the bind call only
+// starts it. Callers get a session immediately and the frontend polls the
+// sandbox until it can serve files and previews.
 func (h *Handlers) provisionSession(ctx context.Context, projectID string) (*Session, error) {
-	if h.sandboxClient == nil {
+	if h.attacher == nil {
 		return nil, fmt.Errorf("sandbox client is not initialized")
 	}
 
-	claimName, err := h.claimSandboxWithEnv(ctx, projectID)
+	claimName, err := h.claimSandbox(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	sb, err := h.sandboxClient.GetSandbox(ctx, claimName, h.config.Namespace)
+	sandboxName, err := h.attacher.AttachSandbox(ctx, claimName, h.config.Namespace)
 	if err != nil {
 		slog.Error("failed to get sandbox handle, cleaning up orphaned claim", "claim", claimName, "error", err)
-		// Best-effort cleanup: delete the orphaned claim so it doesn't leak.
-		_ = h.sandboxClient.DeleteSandbox(ctx, claimName, h.config.Namespace)
+		h.releaseClaim(claimName, "attach failed")
 		return nil, fmt.Errorf("failed to get sandbox handle: %w", err)
+	}
+
+	if outcome, err := h.bindProjectToSandbox(ctx, sandboxName, projectID); err != nil {
+		// Only release when the bind is PROVEN not to have happened. A transport
+		// error, a cancelled caller, or an ambiguous 5xx does not prove that: the
+		// sandbox can have recorded the project and started bootstrap before its
+		// response was lost, and deleting the claim then destroys a live sandbox
+		// that is busy building somebody's workspace. Under an exhausted block
+		// storage quota the pool member that is destroyed may be unreplaceable,
+		// whereas a retained claim is recoverable by hand. See bindOutcome.
+		if outcome.releasable() {
+			slog.Error("bind was rejected outright, cleaning up the claim",
+				"claim", claimName, "sandbox", sandboxName, "projectId", projectID, "error", err)
+			h.releaseClaim(claimName, "bind rejected")
+		} else {
+			slog.Error("bind outcome is unknown, retaining the claim rather than risk deleting a bound sandbox",
+				"claim", claimName, "sandbox", sandboxName, "projectId", projectID, "error", err)
+		}
+		return nil, err
 	}
 
 	session := &Session{
 		ID:            fmt.Sprintf("sess-%d", time.Now().UnixNano()),
 		ProjectID:     projectID,
-		SandboxID:     sb.SandboxName(),
-		ClaimName:     sb.ClaimName(),
+		SandboxID:     sandboxName,
+		ClaimName:     claimName,
 		Namespace:     h.config.Namespace,
 		LastHeartbeat: time.Now(),
 		Status:        "running",
@@ -413,35 +623,176 @@ func (h *Handlers) provisionSession(ctx context.Context, projectID string) (*Ses
 	return session, nil
 }
 
-// claimSandboxWithEnv creates a SandboxClaim with the PROJECT_ID environment
-// variable injected so the Secondary Backend can scope S3 backups and
-// conversation history to the correct project.
-func (h *Handlers) claimSandboxWithEnv(ctx context.Context, projectID string) (string, error) {
+const (
+	// claimCleanupTimeout bounds one attempt at releasing an orphaned claim.
+	claimCleanupTimeout = 20 * time.Second
+
+	// claimCleanupAttempts is how many times releasing a claim is attempted
+	// before giving up and logging loudly. A leaked claim permanently removes a
+	// member from the warm pool, so it is worth more than one try.
+	claimCleanupAttempts = 3
+
+	// claimCleanupRetryDelay is the pause between cleanup attempts.
+	claimCleanupRetryDelay = 2 * time.Second
+)
+
+// releaseClaim deletes a claim that could not be turned into a usable session.
+//
+// It deliberately does NOT use the request context. The common reason a bind or
+// attach fails is that the caller's context was cancelled (client disconnect or
+// request timeout), and reusing it would make the delete fail instantly —
+// leaking the claim and taking a warm pool member out of circulation until
+// somebody cleans it up by hand. Cleanup therefore runs on a detached context
+// with its own budget, asynchronously so the failing request still returns
+// promptly, and retries before giving up.
+func (h *Handlers) releaseClaim(claimName, reason string) {
+	if h.attacher == nil || claimName == "" {
+		return
+	}
+	namespace := h.config.Namespace
+
+	// Registering after shutdown has begun would race WaitForClaimCleanup's
+	// Wait, and the goroutine would in any case not be waited for. Log loudly
+	// instead: the operator needs to know this claim was never released.
+	h.cleanupMu.Lock()
+	if h.cleanupClosed {
+		h.cleanupMu.Unlock()
+		slog.Error("shutting down, cannot release orphaned SandboxClaim; it must be deleted manually",
+			"claim", claimName, "namespace", namespace, "reason", reason)
+		return
+	}
+	h.cleanupWG.Add(1)
+	h.cleanupMu.Unlock()
+
+	go func() {
+		defer h.cleanupWG.Done()
+
+		for attempt := 1; attempt <= claimCleanupAttempts; attempt++ {
+			if attempt > 1 {
+				time.Sleep(claimCleanupRetryDelay)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), claimCleanupTimeout)
+			err := h.attacher.DeleteClaim(ctx, claimName, namespace)
+			cancel()
+
+			if err == nil {
+				slog.Info("released orphaned SandboxClaim", "claim", claimName, "reason", reason, "attempt", attempt)
+				return
+			}
+			slog.Error("failed to release orphaned SandboxClaim",
+				"claim", claimName, "reason", reason, "attempt", attempt, "error", err)
+		}
+
+		// Out of attempts. Log at error level with everything an operator needs
+		// to delete it manually; the claim is still holding a warm pool member.
+		slog.Error("giving up on releasing orphaned SandboxClaim, warm pool member is held until it is deleted manually",
+			"claim", claimName, "namespace", namespace, "reason", reason)
+	}()
+}
+
+// WaitForClaimCleanup blocks until every in-flight orphaned-claim cleanup has
+// finished, leaving further cleanup registrable afterwards. Tests use it to
+// assert that cleanup happened; production shutdown uses ShutdownClaimCleanup.
+func (h *Handlers) WaitForClaimCleanup() {
+	h.cleanupWG.Wait()
+}
+
+// ShutdownClaimCleanup closes cleanup registration and waits for the in-flight
+// deletions to finish, bounded by ctx.
+//
+// It exists because claim cleanup is deliberately detached from the request that
+// triggered it: without this, a SIGTERM arriving during a delete attempt (or one
+// of its retry sleeps) exits the process and abandons the delete, leaking
+// exactly the orphaned claim releaseClaim is there to prevent. It must be called
+// after the HTTP server has drained, so handlers have already registered
+// whatever cleanup they need.
+//
+// It reports whether cleanup finished. A false return means ctx expired first and
+// some claims may be orphaned; the per-claim error logs name them.
+func (h *Handlers) ShutdownClaimCleanup(ctx context.Context) bool {
+	h.cleanupMu.Lock()
+	h.cleanupClosed = true
+	h.cleanupMu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		h.cleanupWG.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		return true
+	case <-ctx.Done():
+		slog.Error("shutdown budget expired before orphaned-claim cleanup finished; some SandboxClaims may be leaked",
+			"namespace", h.config.Namespace, "error", ctx.Err())
+		return false
+	}
+}
+
+// claimSandbox creates a bare SandboxClaim against the warm pool.
+//
+// The claim carries NO Env and NO VolumeClaimTemplates on purpose. In
+// agent-sandbox v0.5.0 the SandboxClaim controller treats either of those as
+// "custom configuration" and bypasses warm-pool adoption entirely, cold-creating
+// a fresh Sandbox — which also provisions a brand new PVC per project. That made
+// the warm pool dead code and every project creation depend on a new block
+// storage volume being available. The project ID is therefore delivered to the
+// adopted sandbox afterwards, over HTTP (see bindProjectToSandbox).
+//
+// The name is generated client-side rather than with GenerateName. If the API
+// server accepts the create but the response is lost (timeout, connection
+// reset), GenerateName leaves the claim existing under a name this process never
+// learned, so it can never be deleted — a permanently leaked warm pool member.
+// Knowing the name up front means an ambiguous failure can still be cleaned up.
+func (h *Handlers) claimSandbox(ctx context.Context) (string, error) {
 	if h.k8sClient == nil {
 		return "", fmt.Errorf("k8sClient is not initialized")
 	}
 
+	claimName := fmt.Sprintf("sandbox-claim-%s", uuid.NewString())
 	claim := &extensionsv1beta1.SandboxClaim{
 		ObjectMeta: metav1.ObjectMeta{
-			GenerateName: "sandbox-claim-",
-			Namespace:    h.config.Namespace,
+			Name:      claimName,
+			Namespace: h.config.Namespace,
 		},
 		Spec: extensionsv1beta1.SandboxClaimSpec{
 			WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{
 				Name: h.config.WarmpoolName,
 			},
-			Env: []extensionsv1beta1.EnvVar{
-				{Name: "PROJECT_ID", Value: projectID},
-			},
 		},
 	}
 
 	if err := h.k8sClient.Create(ctx, claim); err != nil {
+		// The create may still have been applied. AlreadyExists proves it was
+		// (and is not our doing, since the name is a fresh UUID); anything else
+		// is ambiguous. Either way the name is known, so release it rather than
+		// let it linger.
+		if apierrors.IsAlreadyExists(err) || !isDefinitelyNotCreated(err) {
+			slog.Warn("SandboxClaim create failed ambiguously, scheduling cleanup for the known name",
+				"claim", claimName, "error", err)
+			h.releaseClaim(claimName, "ambiguous create")
+		}
 		return "", fmt.Errorf("failed to create SandboxClaim: %w", err)
 	}
 
-	slog.Info("SandboxClaim created with PROJECT_ID", "claim", claim.Name, "projectId", projectID)
+	slog.Info("SandboxClaim created for warm pool adoption", "claim", claim.Name)
 	return claim.Name, nil
+}
+
+// isDefinitelyNotCreated reports whether an error proves the API server rejected
+// the object outright, so nothing was persisted and no cleanup is needed.
+// Anything else (timeouts, connection errors, 5xx) must be treated as "maybe
+// created".
+func isDefinitelyNotCreated(err error) bool {
+	return apierrors.IsInvalid(err) ||
+		apierrors.IsBadRequest(err) ||
+		apierrors.IsForbidden(err) ||
+		apierrors.IsUnauthorized(err) ||
+		apierrors.IsNotFound(err) ||
+		apierrors.IsMethodNotSupported(err) ||
+		apierrors.IsRequestEntityTooLargeError(err)
 }
 
 // StartHeartbeatMonitor runs a background worker to monitor heartbeats and suspend idle sandboxes
@@ -514,7 +865,7 @@ func (h *Handlers) DeleteProject(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 2. Find and terminate any active sandbox session associated with this project ID
-	if h.sandboxClient != nil {
+	if h.attacher != nil {
 		h.sessionsMu.Lock()
 		var sessionToClean *Session
 		var sessionKey string

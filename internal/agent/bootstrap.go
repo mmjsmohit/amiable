@@ -4,11 +4,14 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/mmjsmohit/amiable/internal/s3"
 )
@@ -125,8 +128,84 @@ func Bootstrap(ctx context.Context, projectID string, workspaceDir string, s3Cli
 		return nil, fmt.Errorf("failed to start Vite dev server: %w", err)
 	}
 
-	slog.Info("Vite dev server started on port 3000")
+	// 6. Wait until Vite actually accepts connections on port 3000.
+	//
+	// Start() only proves the npm process was spawned; Vite needs a while longer
+	// to bind the port. Returning before that publishes the workspace as ready
+	// while preview traffic (which the Sandbox Router proxies straight to port
+	// 3000, bypassing every guard on the agent API on port 5000) still gets a
+	// 502. Waiting here is what makes the port-5000 readiness signal actually
+	// mean "the preview works".
+	if err := waitForVite(ctx, vitePort, viteReadyTimeout); err != nil {
+		killVite(cmdVite)
+		return nil, err
+	}
+
+	slog.Info("Vite dev server is accepting connections on port 3000")
 	return cmdVite, nil
+}
+
+const (
+	// vitePort is the port the Vite dev server binds, and the port the Sandbox
+	// Router proxies preview traffic to.
+	vitePort = "3000"
+
+	// viteReadyTimeout bounds how long bootstrap waits for Vite to bind its
+	// port. Vite serves a dev bundle lazily, so binding is quick once npm has
+	// resolved the config; this is generous enough for a cold, loaded node.
+	viteReadyTimeout = 90 * time.Second
+
+	// viteProbeInterval is how often the port is probed while waiting.
+	viteProbeInterval = 250 * time.Millisecond
+
+	// viteDialTimeout bounds a single connection attempt.
+	viteDialTimeout = 2 * time.Second
+)
+
+// waitForVite blocks until a TCP connection to port succeeds, the context is
+// done, or viteReadyTimeout elapses.
+//
+// A TCP dial (rather than an HTTP GET) is deliberate: Vite's dev server rejects
+// unexpected Host headers, so a probe could get a 403 from a server that is in
+// fact up and correctly serving the router's hostnames. Accepting a connection
+// is the property the router needs.
+// timeout is a parameter rather than a bare use of viteReadyTimeout so tests can
+// exercise both outcomes without waiting out the production budget.
+func waitForVite(ctx context.Context, port string, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	addr := net.JoinHostPort("127.0.0.1", port)
+	dialer := &net.Dialer{Timeout: viteDialTimeout}
+
+	for {
+		conn, err := dialer.DialContext(ctx, "tcp", addr)
+		if err == nil {
+			conn.Close()
+			return nil
+		}
+
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("vite dev server did not start listening on port %s within %s: %w",
+				port, timeout, ctx.Err())
+		case <-time.After(viteProbeInterval):
+		}
+	}
+}
+
+// killVite terminates a Vite process that was started but never became usable,
+// so a failed bootstrap does not leave an orphan holding port 3000 and blocking
+// the retry.
+func killVite(cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		_ = cmd.Process.Kill()
+	}
+	// Reap it so it does not linger as a zombie.
+	go func() { _ = cmd.Wait() }()
 }
 
 var (

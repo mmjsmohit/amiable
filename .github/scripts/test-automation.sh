@@ -61,16 +61,65 @@ secret_env=(
   LLM_API_KEY=unit-llm-secret R2_BUCKET=unit-bucket R2_REGION=unit-region
   R2_ENDPOINT=https://unit.invalid R2_ACCESS_KEY=unit-access-secret
   R2_SECRET_KEY=unit-r2-secret CLOUDFLARE_API_TOKEN=unit-cf-secret
+  SANDBOX_BIND_SECRET=unit-bind-secret
 )
 first="$mock/first.out"; first_outputs="$mock/first.outputs"
 env PATH="$mock:$PATH" MOCK_KUBE_STORE="$mock/store" RUNNER_TEMP="$mock" GITHUB_OUTPUT="$first_outputs" "${secret_env[@]}" .github/scripts/apply-secrets.sh >"$first"
 grep -q '^amiable_changed=true$' "$first_outputs"; grep -q '^cloudflare_changed=true$' "$first_outputs"
-[[ $(jq -r '.data | keys | sort | join(",")' "$mock/store/default_amiable-secrets.json") == 'llm-api-key,r2-access-key,r2-bucket,r2-endpoint,r2-region,r2-secret-key' ]]
+[[ $(jq -r '.data | keys | sort | join(",")' "$mock/store/default_amiable-secrets.json") == 'llm-api-key,r2-access-key,r2-bucket,r2-endpoint,r2-region,r2-secret-key,sandbox-bind-secret' ]]
 [[ $(jq -r '.data | keys | join(",")' "$mock/store/cert-manager_cloudflare-api-token.json") == api-token ]]
-if grep -Eq 'unit-(llm|access|r2|cf)-secret' "$first"; then printf 'Secret reconciliation leaked a test value\n' >&2; exit 1; fi
+if grep -Eq 'unit-(llm|access|r2|cf|bind)-secret' "$first"; then printf 'Secret reconciliation leaked a test value\n' >&2; exit 1; fi
 second_outputs="$mock/second.outputs"
 env PATH="$mock:$PATH" MOCK_KUBE_STORE="$mock/store" RUNNER_TEMP="$mock" GITHUB_OUTPUT="$second_outputs" "${secret_env[@]}" .github/scripts/apply-secrets.sh >/dev/null
 grep -q '^amiable_changed=false$' "$second_outputs"; grep -q '^cloudflare_changed=false$' "$second_outputs"
 .github/scripts/test-review-behavior.sh
+
+# The live smoke test polls for the workspace to come up, and a smoke failure
+# triggers rollback-production.sh. If its deadline is shorter than the sandbox's
+# own bootstrap retry budget, a sandbox that is behaving exactly as configured
+# gets failed and rolled back: the first attempts consume their timeouts and the
+# deploy is torn down before the last one, which would have succeeded, is even
+# tried. Derive both numbers from their real sources so the two cannot drift.
+smoke=.github/scripts/verify-live-sandbox.sh
+srv=cmd/secondary-backend/server.go
+go_const() { # go_const <name> <unit-seconds>
+  local n v
+  n=$(grep -Eo "^\s*$1 = [0-9]+( \* time\.(Minute|Second))?" "$srv" | grep -Eo '[0-9]+' | head -1)
+  [[ -n "$n" ]] || { printf 'Could not read %s from %s.\n' "$1" "$srv" >&2; exit 1; }
+  v=$2; printf '%s' $(( n * v ))
+}
+sh_var() {
+  local n
+  n=$(grep -Eo "^$1=[0-9]+" "$smoke" | grep -Eo '[0-9]+' | head -1)
+  [[ -n "$n" ]] || { printf 'Could not read %s from %s.\n' "$1" "$smoke" >&2; exit 1; }
+  printf '%s' "$n"
+}
+srv_attempts=$(go_const bootstrapAttempts 1)
+srv_timeout_s=$(go_const bootstrapTimeout 60)
+srv_delay_s=$(go_const bootstrapRetryDelay 1)
+srv_budget_s=$(( srv_attempts * srv_timeout_s + (srv_attempts - 1) * srv_delay_s ))
+
+# The smoke script must model the same policy...
+for pair in "bootstrap_attempts:$srv_attempts" "bootstrap_timeout_s:$srv_timeout_s" "bootstrap_retry_delay_s:$srv_delay_s"; do
+  name=${pair%%:*}; want=${pair##*:}; got=$(sh_var "$name")
+  [[ "$got" == "$want" ]] || {
+    printf '%s has %s=%s but %s says %s. The smoke deadline must track the sandbox retry policy.\n' \
+      "$smoke" "$name" "$got" "$srv" "$want" >&2
+    exit 1
+  }
+done
+# ...and its deadline must cover the whole of it.
+smoke_budget_s=$(bash -c 'bootstrap_attempts='"$srv_attempts"'; bootstrap_timeout_s='"$srv_timeout_s"'; bootstrap_retry_delay_s='"$srv_delay_s"'
+  '"$(grep -E '^bootstrap_budget_s=' "$smoke")"'
+  printf "%s" "$bootstrap_budget_s"')
+[[ "$smoke_budget_s" == "$srv_budget_s" ]] || {
+  printf '%s computes a bootstrap budget of %ss, but %s permits %ss.\n' \
+    "$smoke" "$smoke_budget_s" "$srv" "$srv_budget_s" >&2
+  exit 1
+}
+grep -qE '^deadline=\$\(\( \$\(date \+%s\) \+ bootstrap_budget_s \+ [0-9]+ \)\)$' "$smoke" || {
+  printf '%s must derive its workspace deadline from bootstrap_budget_s plus a margin.\n' "$smoke" >&2
+  exit 1
+}
 
 printf 'GitHub automation syntax and local contracts passed.\n'

@@ -19,5 +19,5 @@ restore_one() {
   [[ $(jq -cS '.data' <<<"$live" | sha256sum | cut -d' ' -f1) == $(jq -cS '.data' "$file" | sha256sum | cut -d' ' -f1) ]] || die "restored data mismatch for $ns/$name"
   rm -f "$clean"
 }
-restore_one "${1:?amiable rollback file required}" default amiable-secrets 'llm-api-key,r2-access-key,r2-bucket,r2-endpoint,r2-region,r2-secret-key'
+restore_one "${1:?amiable rollback file required}" default amiable-secrets 'llm-api-key,r2-access-key,r2-bucket,r2-endpoint,r2-region,r2-secret-key,sandbox-bind-secret'
 restore_one "${2:?cloudflare rollback file required}" cert-manager cloudflare-api-token 'api-token'
