@@ -9,16 +9,17 @@ die() { printf 'verify-production: %s\n' "$*" >&2; exit 1; }
 : "${SANDBOX_ROUTER_REF:?SANDBOX_ROUTER_REF is required}"
 : "${SANDBOX_ROUTER_CHILD_DIGEST:?SANDBOX_ROUTER_CHILD_DIGEST is required}"
 
+# containerd reports the pulled parent index digest, other runtimes the resolved amd64 child; both are verified, so accept either exact digest in bare or repo-qualified form.
 verify_runtime_digest() {
   local selector=$1 container=$2 expected_ref=$3 expected_child=$4 pods
   pods=$(kubectl get pods -n default -l "$selector" -o json)
   [[ $(jq '.items | length' <<<"$pods") -gt 0 ]] || die "no Pods found for $selector"
-  jq -e --arg container "$container" --arg ref "$expected_ref" --arg child "$expected_child" '
+  jq -e --arg container "$container" --arg ref "$expected_ref" --arg parent "${expected_ref##*@}" --arg child "$expected_child" '
     all(.items[];
       (any(.status.conditions[]?; .type == "Ready" and .status == "True")) and
       ([.spec.containers[] | select(.name == $container) | .image] == [$ref]) and
-      ([.status.containerStatuses[]? | select(.name == $container) | .imageID | contains($child)] == [true])
-    )' <<<"$pods" >/dev/null || die "runtime child digest/readiness drift for $selector"
+      ([.status.containerStatuses[]? | select(.name == $container) | .imageID | split("@") | last | . == $parent or . == $child] == [true])
+    )' <<<"$pods" >/dev/null || die "runtime digest/readiness drift for $selector"
 }
 
 kubectl rollout status deployment/llm-proxy-deployment -n default --timeout=5m

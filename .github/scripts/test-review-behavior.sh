@@ -249,4 +249,72 @@ EOF
 chmod +x "$tmp/rollback-fails"
 set +e; .github/scripts/preserve-original-status.sh 37 "$tmp/rollback-fails" >/dev/null 2>&1; preserved=$?; set -e
 [[ "$preserved" == 37 ]]
+# Runtime digest acceptance: containerd reports the pulled parent index digest, other
+# runtimes the resolved linux/amd64 child digest. Rotation and production verification
+# accept either exact digest, bare or repository-qualified, and reject anything else.
+parent_ref=ghcr.io/mmjsmohit/react-agent-runner@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+parent_digest=sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+child_digest=sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+other_digest=sha256:1111111111111111111111111111111111111111111111111111111111111111
+mkdir "$tmp/digest"
+cat >"$tmp/digest/kubectl" <<'EOF'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+sandbox='{"metadata":{"name":"warm-1","ownerReferences":[{"uid":"pool-uid","kind":"SandboxWarmPool","name":"react-agent-warm-pool"}]},"status":{"podName":"pod-warm-1"}}'
+case "$1 $2" in
+  'get sandboxwarmpool') echo '{"metadata":{"uid":"pool-uid"}}' ;;
+  'get sandboxes') echo "{\"items\":[$sandbox]}" ;;
+  'get sandbox') echo "$sandbox" ;;
+  'get pods') echo '{"items":[]}' ;;
+  'get pod') printf '{"spec":{"containers":[{"name":"react-agent","image":"%s","env":[{"valueFrom":{"secretKeyRef":{"name":"amiable-secrets"}}}]}]},"status":{"conditions":[{"type":"Ready","status":"True"}],"containerStatuses":[{"name":"react-agent","imageID":"%s"}]}}\n' "${MOCK_SPEC_IMAGE:-$REACT_AGENT_RUNNER_REF}" "${MOCK_IMAGE_ID:?}" ;;
+  *) exit 2 ;;
+esac
+EOF
+chmod +x "$tmp/digest/kubectl"
+rotate_with_image_id() {
+  PATH="$tmp/digest:$PATH" MOCK_IMAGE_ID="$1" MOCK_SPEC_IMAGE="${2:-$parent_ref}" GITHUB_OUTPUT=/dev/null EXPECTED_WARM_REPLICAS=1 \
+    ROTATION_SLEEP_SECONDS=0 ROTATION_TIMEOUT_SECONDS=2 \
+    REACT_AGENT_RUNNER_REF="$parent_ref" REACT_AGENT_RUNNER_CHILD_DIGEST="$child_digest" \
+    .github/scripts/rotate-warm-sandboxes.sh >/dev/null 2>&1
+}
+rotate_with_image_id "ghcr.io/mmjsmohit/react-agent-runner@$parent_digest"
+rotate_with_image_id "ghcr.io/mmjsmohit/react-agent-runner@$child_digest"
+rotate_with_image_id "$child_digest"
+if rotate_with_image_id "ghcr.io/mmjsmohit/react-agent-runner@$other_digest"; then exit 1; fi
+# A digest that merely embeds an expected one is not an expected digest.
+if rotate_with_image_id "$parent_digest"extra; then exit 1; fi
+if rotate_with_image_id "sha256:${child_digest#sha256:}extra"; then exit 1; fi
+# The spec image pin stays authoritative even when the runtime digest matches.
+if rotate_with_image_id "$parent_digest" "ghcr.io/mmjsmohit/react-agent-runner@$other_digest"; then exit 1; fi
+
+sed -n '/^verify_runtime_digest()/,/^}/p' .github/scripts/verify-production.sh >"$tmp/digest/verify_fn.sh"
+cat >"$tmp/digest/verify-case.sh" <<'EOF'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+die() { printf 'verify-production: %s\n' "$*" >&2; exit 1; }
+kubectl() { echo "${MOCK_PODS:?}"; }
+# shellcheck source=/dev/null
+source "${VERIFY_FN:?}"
+verify_runtime_digest app=llm-proxy llm-proxy "${MOCK_REF:?}" "${MOCK_CHILD:?}"
+EOF
+chmod +x "$tmp/digest/verify-case.sh"
+pod_json() { printf '{"spec":{"containers":[{"name":"llm-proxy","image":"%s"}]},"status":{"conditions":[{"type":"Ready","status":"True"}],"containerStatuses":[%s]}}' "${2:-$parent_ref}" "$1"; }
+status_json() { printf '{"name":"llm-proxy","imageID":"%s"}' "$1"; }
+verify_pods() {
+  MOCK_REF="$parent_ref" MOCK_CHILD="$child_digest" MOCK_PODS="{\"items\":[$1]}" VERIFY_FN="$tmp/digest/verify_fn.sh" \
+    "$tmp/digest/verify-case.sh" >/dev/null 2>&1
+}
+verify_with_image_id() { verify_pods "$(pod_json "$(status_json "$1")" "${2:-}")"; }
+verify_with_image_id "ghcr.io/mmjsmohit/react-agent-runner@$parent_digest"
+verify_with_image_id "ghcr.io/mmjsmohit/react-agent-runner@$child_digest"
+verify_with_image_id "$parent_digest"
+if verify_with_image_id "ghcr.io/mmjsmohit/react-agent-runner@$other_digest"; then exit 1; fi
+if verify_with_image_id "$parent_digest"extra; then exit 1; fi
+if verify_with_image_id "$child_digest"extra; then exit 1; fi
+if verify_with_image_id "$parent_digest" "ghcr.io/mmjsmohit/react-agent-runner@$other_digest"; then exit 1; fi
+# Every Pod must satisfy the check, and exactly one matching container status must exist.
+if verify_pods "$(pod_json "$(status_json "$parent_digest")"),$(pod_json "$(status_json "$other_digest")")"; then exit 1; fi
+if verify_pods "$(pod_json '')"; then exit 1; fi
+if verify_pods "$(pod_json "$(status_json "$parent_digest"),$(status_json "$child_digest")")"; then exit 1; fi
+
 printf 'Review behavioral mocks passed.\n'
