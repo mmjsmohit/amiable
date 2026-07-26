@@ -37,7 +37,6 @@ func testServer(t *testing.T, bootstrap func(ctx context.Context, projectID stri
 	dir := t.TempDir()
 	srv := newAgentServer(
 		context.Background(),
-		dir,
 		wsServer,
 		agent.NewRegistry(dir, wsServer),
 		func(projectID string) (llm.Provider, error) { return stubProvider{}, nil },
@@ -350,17 +349,63 @@ func TestShutdownStopsSyncAndReportsBackup(t *testing.T) {
 func TestBindFromProjectIDEnv(t *testing.T) {
 	srv, rec := testServer(t, nil)
 
-	outcome, err := srv.Bind("local-test-project")
+	started, err := srv.Bind("local-test-project")
 	if err != nil {
 		t.Fatalf("Bind returned error: %v", err)
 	}
-	if outcome != bindStarted {
-		t.Fatalf("outcome = %v, want bindStarted", outcome)
+	if !started {
+		t.Fatal("Bind on an unbound sandbox should report that it started bootstrap")
 	}
 	if got := rec.wait(t); got != "local-test-project" {
 		t.Fatalf("bootstrap ran for %q", got)
 	}
 	waitFor(t, srv.workspaceReady, "workspace ready")
+}
+
+// TestWriteWorkspaceReadiness covers the workspace-readiness gate behind /workspacez.
+// Pod-level readiness (/healthz, /readyz) deliberately ignores this signal so a
+// warm, unbound sandbox can still become Ready and be adopted by a claim; this
+// gate is what keeps the Sandbox Router from forwarding preview traffic to a
+// workspace whose Vite dev server is not listening yet.
+func TestWriteWorkspaceReadiness(t *testing.T) {
+	tests := []struct {
+		name           string
+		ready          bool
+		wantStatus     int
+		wantBody       string
+		wantRetryAfter string
+	}{
+		{
+			name:           "not ready during bootstrap",
+			ready:          false,
+			wantStatus:     http.StatusServiceUnavailable,
+			wantBody:       "BOOTSTRAPPING",
+			wantRetryAfter: "5",
+		},
+		{
+			name:       "ready after bootstrap",
+			ready:      true,
+			wantStatus: http.StatusOK,
+			wantBody:   "OK",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			writeWorkspaceReadiness(rec, tc.ready)
+
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d", rec.Code, tc.wantStatus)
+			}
+			if got := rec.Body.String(); got != tc.wantBody {
+				t.Fatalf("body = %q, want %q", got, tc.wantBody)
+			}
+			if got := rec.Header().Get("Retry-After"); got != tc.wantRetryAfter {
+				t.Fatalf("Retry-After = %q, want %q", got, tc.wantRetryAfter)
+			}
+		})
+	}
 }
 
 func postJSON(t *testing.T, h http.Handler, path, body string) *httptest.ResponseRecorder {

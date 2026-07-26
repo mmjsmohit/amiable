@@ -34,16 +34,15 @@ const (
 
 	// bindRetryDelay is the pause between bind attempts.
 	bindRetryDelay = 500 * time.Millisecond
+
+	// maxBindResponseBytes caps how much of a bind response is read; the body is
+	// only used for error messages.
+	maxBindResponseBytes = 4 << 10
 )
 
-// bindProjectToSandbox tells a claimed sandbox which project it serves.
-//
-// This replaces injecting PROJECT_ID via SandboxClaim.Spec.Env: in
-// agent-sandbox v0.5.0 a claim carrying Env (or volumeClaimTemplates) makes the
-// controller bypass warm-pool adoption and cold-create a Sandbox, which also
-// provisions a brand new PVC per project. Claims are now bare, so an
-// already-warm Sandbox (with an already-bound volume) is adopted, and the
-// project ID is delivered over HTTP afterwards.
+// bindProjectToSandbox tells a claimed sandbox which project it serves. This is
+// what replaces injecting PROJECT_ID via SandboxClaim.Spec.Env (see
+// claimSandbox for why the claim has to stay bare).
 //
 // The call is routed through the Sandbox Router using its header-based
 // addressing (X-Sandbox-ID / X-Sandbox-Namespace / X-Sandbox-Port), which works
@@ -52,10 +51,10 @@ const (
 // rehydrate, npm install, Vite) continues asynchronously inside the sandbox.
 func (h *Handlers) bindProjectToSandbox(ctx context.Context, sandboxName, projectID string) error {
 	if sandboxName == "" {
-		return fmt.Errorf("sandbox name is required to bind a project")
+		return errors.New("sandbox name is required to bind a project")
 	}
 	if projectID == "" {
-		return fmt.Errorf("project id is required to bind a project")
+		return errors.New("project id is required to bind a project")
 	}
 
 	base := normalizeGatewayURL(h.config.GatewayURL)
@@ -78,7 +77,7 @@ func (h *Handlers) bindProjectToSandbox(ctx context.Context, sandboxName, projec
 			}
 		}
 
-		lastErr = h.doBindRequest(ctx, base, sandboxName, projectID, payload)
+		lastErr = h.doBindRequest(ctx, base, sandboxName, payload)
 		if lastErr == nil {
 			slog.Info("bound project to sandbox", "sandbox", sandboxName, "projectId", projectID, "attempt", attempt)
 			return nil
@@ -116,7 +115,7 @@ func isRetryableBindError(err error) bool {
 }
 
 // doBindRequest performs a single POST to the sandbox's bind endpoint.
-func (h *Handlers) doBindRequest(ctx context.Context, base, sandboxName, projectID string, payload []byte) error {
+func (h *Handlers) doBindRequest(ctx context.Context, base, sandboxName string, payload []byte) error {
 	reqCtx, cancel := context.WithTimeout(ctx, bindTimeout)
 	defer cancel()
 
@@ -129,42 +128,34 @@ func (h *Handlers) doBindRequest(ctx context.Context, base, sandboxName, project
 	req.Header.Set("X-Sandbox-Namespace", h.config.Namespace)
 	req.Header.Set("X-Sandbox-Port", sandboxAgentPort)
 
-	resp, err := h.httpClient().Do(req)
+	resp, err := h.bindClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("bind request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
+	// Drain a bounded amount of the body so the connection can be reused, and
+	// so a rejection can quote what the sandbox said.
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxBindResponseBytes))
+
 	// 200 (already bound to this project) and 202 (binding accepted, bootstrap
 	// started) are both success.
 	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusAccepted {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 		return nil
 	}
-
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
 	return &bindStatusError{status: resp.StatusCode, body: strings.TrimSpace(string(body))}
-}
-
-// httpClient returns the client used for sandbox bind calls, defaulting to a
-// bounded-timeout client. Tests inject their own.
-func (h *Handlers) httpClient() *http.Client {
-	if h.bindClient != nil {
-		return h.bindClient
-	}
-	return &http.Client{Timeout: bindTimeout}
 }
 
 // normalizeGatewayURL makes GATEWAY_URL usable as a request base: it trims
 // trailing slashes and prepends http:// when no scheme is present (a bare
 // host:port would otherwise be parsed as a relative path).
 func normalizeGatewayURL(raw string) string {
-	url := strings.TrimSpace(raw)
-	if url == "" {
+	base := strings.TrimSpace(raw)
+	if base == "" {
 		return ""
 	}
-	if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
-		url = "http://" + url
+	if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
+		base = "http://" + base
 	}
-	return strings.TrimRight(url, "/")
+	return strings.TrimRight(base, "/")
 }

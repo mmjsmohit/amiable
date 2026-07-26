@@ -33,19 +33,13 @@ type Session struct {
 	Status        string    `json:"status"` // "running", "suspended"
 }
 
-// claimedSandbox is the part of an attached agent-sandbox handle that session
-// provisioning reads.
-type claimedSandbox interface {
-	SandboxName() string
-	ClaimName() string
-}
-
-// sandboxAttacher is the subset of the agent-sandbox SDK client used to attach
-// to a claimed sandbox and to release a claim again. Keeping it behind an
-// interface lets the claim-cleanup contract be unit tested without a cluster.
+// sandboxAttacher attaches to the Sandbox a claim adopted and releases claims
+// again. It is an interface so the claim-cleanup contract of provisionSession
+// can be unit tested without a cluster.
 type sandboxAttacher interface {
-	GetSandbox(ctx context.Context, claimName, namespace string) (claimedSandbox, error)
-	DeleteSandbox(ctx context.Context, claimName, namespace string) error
+	// AttachSandbox resolves a claim to the name of the Sandbox it adopted.
+	AttachSandbox(ctx context.Context, claimName, namespace string) (string, error)
+	DeleteClaim(ctx context.Context, claimName, namespace string) error
 }
 
 // sdkAttacher adapts *sandbox.Client to sandboxAttacher.
@@ -53,15 +47,15 @@ type sdkAttacher struct {
 	client *sandbox.Client
 }
 
-func (a sdkAttacher) GetSandbox(ctx context.Context, claimName, namespace string) (claimedSandbox, error) {
+func (a sdkAttacher) AttachSandbox(ctx context.Context, claimName, namespace string) (string, error) {
 	sb, err := a.client.GetSandbox(ctx, claimName, namespace)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	return sb, nil
+	return sb.SandboxName(), nil
 }
 
-func (a sdkAttacher) DeleteSandbox(ctx context.Context, claimName, namespace string) error {
+func (a sdkAttacher) DeleteClaim(ctx context.Context, claimName, namespace string) error {
 	return a.client.DeleteSandbox(ctx, claimName, namespace)
 }
 
@@ -75,7 +69,7 @@ type Handlers struct {
 	sessionsMu sync.RWMutex
 
 	// bindClient issues the project-bind call to a claimed sandbox through the
-	// Sandbox Router. Nil means "use a default client"; tests override it.
+	// Sandbox Router. Tests override it.
 	bindClient *http.Client
 }
 
@@ -87,11 +81,12 @@ func NewHandlers(
 	s3Client *s3.Client,
 ) *Handlers {
 	h := &Handlers{
-		store:     store,
-		config:    cfg,
-		k8sClient: k8sClient,
-		s3Client:  s3Client,
-		sessions:  make(map[string]*Session),
+		store:      store,
+		config:     cfg,
+		k8sClient:  k8sClient,
+		s3Client:   s3Client,
+		sessions:   make(map[string]*Session),
+		bindClient: &http.Client{Timeout: bindTimeout},
 	}
 	// A nil SDK client means sandbox provisioning is disabled (local mode), so
 	// leave the interface nil rather than wrapping a typed nil.
@@ -435,28 +430,28 @@ func (h *Handlers) provisionSession(ctx context.Context, projectID string) (*Ses
 		return nil, err
 	}
 
-	sb, err := h.attacher.GetSandbox(ctx, claimName, h.config.Namespace)
+	sandboxName, err := h.attacher.AttachSandbox(ctx, claimName, h.config.Namespace)
 	if err != nil {
 		slog.Error("failed to get sandbox handle, cleaning up orphaned claim", "claim", claimName, "error", err)
 		// Best-effort cleanup: delete the orphaned claim so it doesn't leak.
-		_ = h.attacher.DeleteSandbox(ctx, claimName, h.config.Namespace)
+		_ = h.attacher.DeleteClaim(ctx, claimName, h.config.Namespace)
 		return nil, fmt.Errorf("failed to get sandbox handle: %w", err)
 	}
 
-	if err := h.bindProjectToSandbox(ctx, sb.SandboxName(), projectID); err != nil {
+	if err := h.bindProjectToSandbox(ctx, sandboxName, projectID); err != nil {
 		slog.Error("failed to bind project to sandbox, cleaning up claim",
-			"claim", claimName, "sandbox", sb.SandboxName(), "projectId", projectID, "error", err)
+			"claim", claimName, "sandbox", sandboxName, "projectId", projectID, "error", err)
 		// Same leak-avoidance contract as above: an unbound sandbox is useless,
 		// so release the claim instead of holding a warm pool member hostage.
-		_ = h.attacher.DeleteSandbox(ctx, claimName, h.config.Namespace)
+		_ = h.attacher.DeleteClaim(ctx, claimName, h.config.Namespace)
 		return nil, err
 	}
 
 	session := &Session{
 		ID:            fmt.Sprintf("sess-%d", time.Now().UnixNano()),
 		ProjectID:     projectID,
-		SandboxID:     sb.SandboxName(),
-		ClaimName:     sb.ClaimName(),
+		SandboxID:     sandboxName,
+		ClaimName:     claimName,
 		Namespace:     h.config.Namespace,
 		LastHeartbeat: time.Now(),
 		Status:        "running",

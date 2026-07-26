@@ -37,18 +37,6 @@ var (
 	errAlreadyBound = errors.New("sandbox already bound to another project")
 )
 
-// bindOutcome distinguishes the first bind (which starts bootstrap) from an
-// idempotent repeat of the same bind.
-type bindOutcome int
-
-const (
-	// bindStarted means this call assigned the project and kicked off bootstrap.
-	bindStarted bindOutcome = iota
-	// bindAlreadyBound means the sandbox was already bound to the same project;
-	// bootstrap is either in flight or already finished.
-	bindAlreadyBound
-)
-
 // agentServer holds the per-sandbox state that used to be derived from
 // PROJECT_ID at process start.
 //
@@ -59,9 +47,8 @@ const (
 // bootstrap. PROJECT_ID is still honoured at startup as a local/dev shortcut
 // that binds immediately.
 type agentServer struct {
-	workspaceDir string
-	wsServer     *ws.Server
-	registry     *agent.Registry
+	wsServer *ws.Server
+	registry *agent.Registry
 
 	// newProvider builds the LLM provider for a project. It is only called once
 	// a project is known, because the proxy provider stamps every request with
@@ -97,7 +84,6 @@ type agentServer struct {
 // every bind and is cancelled by the caller during shutdown.
 func newAgentServer(
 	bootstrapCtx context.Context,
-	workspaceDir string,
 	wsServer *ws.Server,
 	registry *agent.Registry,
 	newProvider func(projectID string) (llm.Provider, error),
@@ -105,7 +91,6 @@ func newAgentServer(
 	startSyncFn func(projectID string) func(),
 ) *agentServer {
 	return &agentServer{
-		workspaceDir: workspaceDir,
 		wsServer:     wsServer,
 		registry:     registry,
 		newProvider:  newProvider,
@@ -131,12 +116,14 @@ func (s *agentServer) workspaceReady() bool {
 }
 
 // Bind assigns projectID to this sandbox and starts the workspace bootstrap in
-// the background. It returns as soon as the assignment is recorded: bootstrap
-// can take minutes, so the caller (the primary backend, inside an HTTP request)
-// must not wait for it.
-func (s *agentServer) Bind(projectID string) (bindOutcome, error) {
+// the background, reporting whether this call is the one that started it (false
+// means the sandbox was already bound to the same project, i.e. an idempotent
+// repeat). It returns as soon as the assignment is recorded: bootstrap can take
+// minutes, so the caller (the primary backend, inside an HTTP request) must not
+// wait for it.
+func (s *agentServer) Bind(projectID string) (started bool, err error) {
 	if !projectIDPattern.MatchString(projectID) {
-		return 0, fmt.Errorf("%w: %q", errInvalidProjectID, projectID)
+		return false, fmt.Errorf("%w: %q", errInvalidProjectID, projectID)
 	}
 
 	s.mu.Lock()
@@ -145,15 +132,15 @@ func (s *agentServer) Bind(projectID string) (bindOutcome, error) {
 		s.mu.Unlock()
 		if bound == projectID {
 			// Idempotent retry (the primary backend may re-issue the bind).
-			return bindAlreadyBound, nil
+			return false, nil
 		}
-		return 0, fmt.Errorf("%w: bound to %q", errAlreadyBound, bound)
+		return false, fmt.Errorf("%w: bound to %q", errAlreadyBound, bound)
 	}
 
 	provider, err := s.newProvider(projectID)
 	if err != nil {
 		s.mu.Unlock()
-		return 0, fmt.Errorf("failed to create LLM provider: %w", err)
+		return false, fmt.Errorf("failed to create LLM provider: %w", err)
 	}
 
 	s.projectID = projectID
@@ -162,7 +149,7 @@ func (s *agentServer) Bind(projectID string) (bindOutcome, error) {
 	s.mu.Unlock()
 
 	s.startBootstrap(projectID)
-	return bindStarted, nil
+	return true, nil
 }
 
 // startBootstrap runs the workspace bootstrap for projectID in the background.
@@ -330,7 +317,7 @@ func (s *agentServer) routes() *http.ServeMux {
 	// GET /workspacez -> workspace readiness: 200 only once the bound project's
 	// workspace has been rehydrated/scaffolded and Vite is up.
 	mux.HandleFunc("GET /workspacez", func(w http.ResponseWriter, r *http.Request) {
-		writeReadiness(w, s.workspaceReady())
+		writeWorkspaceReadiness(w, s.workspaceReady())
 	})
 
 	return mux
@@ -346,7 +333,7 @@ func (s *agentServer) handleBindProject(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	outcome, err := s.Bind(req.ProjectID)
+	started, err := s.Bind(req.ProjectID)
 	switch {
 	case errors.Is(err, errInvalidProjectID):
 		writeJSONError(w, http.StatusBadRequest, "project_id is required and must match [A-Za-z0-9._-]{1,128}")
@@ -360,7 +347,7 @@ func (s *agentServer) handleBindProject(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if outcome == bindStarted {
+	if started {
 		slog.Info("Sandbox bound to project, bootstrapping workspace", "projectId", req.ProjectID)
 		// 202: the binding is recorded, bootstrap continues in the background.
 		s.writeBindingState(w, http.StatusAccepted)
@@ -449,13 +436,14 @@ func (s *agentServer) writeWorkspaceUnavailable(w http.ResponseWriter) {
 // writeBindingState renders the shared bind response body.
 func (s *agentServer) writeBindingState(w http.ResponseWriter, status int) {
 	projectID, _ := s.boundProject()
+	ready := s.workspaceReady()
+
 	state := "unbound"
-	switch {
-	case projectID == "":
-	case s.workspaceReady():
-		state = "ready"
-	default:
+	if projectID != "" {
 		state = "bootstrapping"
+		if ready {
+			state = "ready"
+		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -463,7 +451,7 @@ func (s *agentServer) writeBindingState(w http.ResponseWriter, status int) {
 	json.NewEncoder(w).Encode(map[string]any{
 		"project_id":      projectID,
 		"status":          state,
-		"workspace_ready": s.workspaceReady(),
+		"workspace_ready": ready,
 	})
 }
 
@@ -481,10 +469,10 @@ func writeProcessHealth(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte("OK"))
 }
 
-// writeReadiness renders the workspace-readiness body used by /workspacez: 200
+// writeWorkspaceReadiness renders the body used by /workspacez: 200
 // once bootstrap has completed for the bound project, 503 with a Retry-After
 // hint while it is still in progress (or has failed, or no project is bound).
-func writeReadiness(w http.ResponseWriter, ready bool) {
+func writeWorkspaceReadiness(w http.ResponseWriter, ready bool) {
 	if !ready {
 		w.Header().Set("Retry-After", "5")
 		w.WriteHeader(http.StatusServiceUnavailable)

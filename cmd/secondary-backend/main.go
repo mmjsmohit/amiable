@@ -119,7 +119,6 @@ func main() {
 
 	srv := newAgentServer(
 		bootstrapCtx,
-		workspaceDir,
 		wsServer,
 		registry,
 		func(pid string) (llm.Provider, error) {

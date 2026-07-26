@@ -15,41 +15,28 @@ import (
 	extensionsv1beta1 "sigs.k8s.io/agent-sandbox/extensions/api/v1beta1"
 )
 
-// fakeSandbox is a minimal claimedSandbox handle.
-type fakeSandbox struct {
-	sandboxName string
-	claimName   string
-}
-
-func (f fakeSandbox) SandboxName() string { return f.sandboxName }
-func (f fakeSandbox) ClaimName() string   { return f.claimName }
-
 // fakeAttacher stands in for the agent-sandbox SDK client so provisioning can be
 // exercised without a cluster. It records claim deletions, which is how the
 // no-leaked-claim contract is asserted.
 type fakeAttacher struct {
-	sandbox   claimedSandbox
-	getErr    error
-	deleteErr error
+	sandboxName string
+	attachErr   error
 
 	attached []string
 	deleted  []string
 }
 
-func (f *fakeAttacher) GetSandbox(ctx context.Context, claimName, namespace string) (claimedSandbox, error) {
+func (f *fakeAttacher) AttachSandbox(ctx context.Context, claimName, namespace string) (string, error) {
 	f.attached = append(f.attached, claimName)
-	if f.getErr != nil {
-		return nil, f.getErr
+	if f.attachErr != nil {
+		return "", f.attachErr
 	}
-	if f.sandbox != nil {
-		return f.sandbox, nil
-	}
-	return fakeSandbox{sandboxName: "sb-" + claimName, claimName: claimName}, nil
+	return f.sandboxName, nil
 }
 
-func (f *fakeAttacher) DeleteSandbox(ctx context.Context, claimName, namespace string) error {
+func (f *fakeAttacher) DeleteClaim(ctx context.Context, claimName, namespace string) error {
 	f.deleted = append(f.deleted, claimName)
-	return f.deleteErr
+	return nil
 }
 
 // bindRecorder captures the bind requests the primary backend issues.
@@ -120,7 +107,8 @@ func TestProvisionSessionBindsProject(t *testing.T) {
 	router, rec := newBindServer(t, http.StatusAccepted)
 
 	handlers.config.GatewayURL = router.URL
-	handlers.attacher = &fakeAttacher{sandbox: fakeSandbox{sandboxName: "sb-warm-1", claimName: "claim-1"}}
+	attacher := &fakeAttacher{sandboxName: "sb-warm-1"}
+	handlers.attacher = attacher
 	handlers.bindClient = router.Client()
 
 	session, err := handlers.provisionSession(context.Background(), "proj-123")
@@ -147,7 +135,7 @@ func TestProvisionSessionBindsProject(t *testing.T) {
 		t.Errorf("bind payload project_id = %q, want proj-123", got)
 	}
 
-	if session.ProjectID != "proj-123" || session.SandboxID != "sb-warm-1" || session.ClaimName != "claim-1" {
+	if session.ProjectID != "proj-123" || session.SandboxID != "sb-warm-1" || session.ClaimName != attacher.attached[0] {
 		t.Errorf("unexpected session: %+v", session)
 	}
 	handlers.sessionsMu.RLock()
@@ -165,7 +153,7 @@ func TestProvisionSessionDeletesClaimWhenBindFails(t *testing.T) {
 	router, rec := newBindServer(t, http.StatusConflict)
 
 	handlers.config.GatewayURL = router.URL
-	attacher := &fakeAttacher{sandbox: fakeSandbox{sandboxName: "sb-warm-2", claimName: "claim-2"}}
+	attacher := &fakeAttacher{sandboxName: "sb-warm-2"}
 	handlers.attacher = attacher
 	handlers.bindClient = router.Client()
 
@@ -198,7 +186,7 @@ func TestProvisionSessionDeletesClaimWhenAttachFails(t *testing.T) {
 	router, rec := newBindServer(t, http.StatusAccepted)
 
 	handlers.config.GatewayURL = router.URL
-	attacher := &fakeAttacher{getErr: fmt.Errorf("sandbox never became ready")}
+	attacher := &fakeAttacher{attachErr: fmt.Errorf("sandbox never became ready")}
 	handlers.attacher = attacher
 	handlers.bindClient = router.Client()
 
