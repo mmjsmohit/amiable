@@ -26,6 +26,53 @@ EOF
 chmod +x "$tmp/crane" "$tmp/ok"
 if PATH="$tmp:$PATH" PUBLISH_VERIFY_COMMAND="$tmp/ok" PUBLISH_RESOLVE_COMMAND="$tmp/ok" GHCR_OWNER=mmjsmohit .github/scripts/publish-immutable.sh release llm-proxy aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa v1.0.0 >/dev/null 2>&1; then exit 1; fi
 
+# Buildx OCI archives are extracted before Trivy receives the layout directory.
+mkdir "$tmp/publish"
+cat >"$tmp/publish/crane" <<'EOF'
+#!/usr/bin/env bash
+if [[ -e "${MOCK_PUBLISH:?}/pushed" ]]; then
+  echo sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+else
+  echo 'MANIFEST_UNKNOWN: 404 Not Found' >&2
+  exit 1
+fi
+EOF
+cat >"$tmp/publish/docker" <<'EOF'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+metadata= archive=
+while (($#)); do
+  case $1 in
+    --metadata-file) metadata=$2; shift 2 ;;
+    --output) archive=${2#type=oci,dest=}; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf '{"containerimage.digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}\n' >"$metadata"
+layout=$(mktemp -d)
+printf '{"imageLayoutVersion":"1.0.0"}\n' >"$layout/oci-layout"
+printf '{"schemaVersion":2,"manifests":[]}\n' >"$layout/index.json"
+tar -cf "$archive" -C "$layout" .
+rm -rf "$layout"
+EOF
+cat >"$tmp/publish/trivy" <<'EOF'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+while (($#)); do [[ $1 == --input ]] && { input=$2; break; }; shift; done
+[[ -d ${input:?} && -f "$input/oci-layout" && -f "$input/index.json" ]]
+EOF
+cat >"$tmp/publish/skopeo" <<'EOF'
+#!/usr/bin/env bash
+[[ $1 == copy && $2 == --all && $3 == --preserve-digests ]]
+touch "${MOCK_PUBLISH:?}/pushed"
+EOF
+chmod +x "$tmp/publish/"{crane,docker,trivy,skopeo}
+publish_out="$tmp/publish/out"
+PATH="$tmp/publish:$PATH" MOCK_PUBLISH="$tmp/publish" GITHUB_OUTPUT="$publish_out" GHCR_OWNER=mmjsmohit \
+  .github/scripts/publish-immutable.sh sha llm-proxy aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+grep -q '^pushed=true$' "$publish_out"
+grep -q '^digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa$' "$publish_out"
+
 # Rotation mock: an expected-image provisioning Sandbox is never deleted; a
 # claim race is skipped; the exact newly created pool-owned Sandbox must become Ready.
 mkdir "$tmp/rotation"; : >"$tmp/rotation/log"; echo 0 >"$tmp/rotation/stale_reads"
