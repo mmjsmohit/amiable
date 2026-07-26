@@ -43,7 +43,8 @@ case "$image" in
 esac
 metadata=$(mktemp "${RUNNER_TEMP:-/tmp}/build-metadata.XXXXXX.json")
 archive=$(mktemp "${RUNNER_TEMP:-/tmp}/image.XXXXXX.oci.tar")
-trap 'rm -f "$metadata" "$archive"' EXIT
+archive_dir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/image.XXXXXX.oci")
+trap 'rm -f "$metadata" "$archive"; rm -rf "$archive_dir"' EXIT
 docker buildx build --platform linux/amd64 --provenance=mode=min --sbom=false \
   --label 'org.opencontainers.image.source=https://github.com/mmjsmohit/amiable' \
   --label "org.opencontainers.image.revision=$commit" \
@@ -52,7 +53,10 @@ docker buildx build --platform linux/amd64 --provenance=mode=min --sbom=false \
   --metadata-file "$metadata" --output "type=oci,dest=$archive" -t "$sha_ref" -f "$dockerfile" .
 built=$(jq -r '.["containerimage.digest"] // empty' "$metadata")
 [[ "$built" =~ ^sha256:[0-9a-f]{64}$ ]] || die "Buildx did not return a parent digest"
-trivy image --input "$archive" --scanners secret --exit-code 1 --quiet
+# Trivy accepts an OCI image layout directory, not a Buildx OCI archive tarball.
+tar -xf "$archive" -C "$archive_dir"
+[[ -f "$archive_dir/oci-layout" && -f "$archive_dir/index.json" ]] || die "Buildx output is not a valid OCI image layout"
+trivy image --input "$archive_dir" --scanners secret --exit-code 1 --quiet
 read -r race_state race_digest < <(lookup "$sha_ref")
 if [[ "$race_state" == present ]]; then verify_existing "$race_digest"; emit pushed false; emit digest "$race_digest"; exit 0; fi
 skopeo copy --all --preserve-digests "oci-archive:$archive" "docker://$sha_ref" >/dev/null
