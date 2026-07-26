@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -298,5 +299,24 @@ func TestScaffoldIfNeededRejectsWorkspaceWithoutManifest(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "package-lock.json") {
 		t.Errorf("error = %v, want it to name the unexpected workspace contents", err)
+	}
+}
+
+// TestViteDevArgsPinStrictPort guards the readiness contract at the argument
+// level. Vite moves to the next free port on a conflict unless --strictPort is
+// set, which would leave it alive on 3001 while the readiness probe succeeded
+// against whatever unrelated process holds 3000. It also pins the port the
+// probe URL is built from, and the bare "--" npm needs to forward the rest.
+func TestViteDevArgsPinStrictPort(t *testing.T) {
+	args := viteDevArgs()
+
+	want := []string{"run", "dev", "--", "--host", viteHost, "--port", vitePort, "--strictPort"}
+	if !slices.Equal(args, want) {
+		t.Fatalf("viteDevArgs() = %q, want %q", args, want)
+	}
+
+	// The probe URL must target the port Vite is actually told to bind.
+	if !strings.Contains(viteProbeURL, ":"+vitePort+"/") {
+		t.Errorf("viteProbeURL %q does not target --port %s", viteProbeURL, vitePort)
 	}
 }

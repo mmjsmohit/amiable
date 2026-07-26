@@ -133,12 +133,7 @@ func Bootstrap(ctx context.Context, projectID string, workspaceDir string, s3Cli
 
 	// 5. Start Vite dev server in the background and wait for it to serve.
 	slog.Info("Starting Vite dev server...")
-	// --strictPort makes Vite fail instead of silently moving to the next free
-	// port. Without it, a port-3000 squatter would leave Vite alive on 3001
-	// while the readiness probe succeeded against the unrelated process, so the
-	// sandbox would report ready while serving somebody else's content.
-	cmdVite := exec.Command("npm", "run", "dev", "--",
-		"--host", viteHost, "--port", vitePort, "--strictPort")
+	cmdVite := exec.Command("npm", viteDevArgs()...)
 	cmdVite.Dir = workspaceDir
 	cmdVite.Stdout = os.Stdout
 	cmdVite.Stderr = os.Stderr
@@ -177,6 +172,17 @@ const (
 	// vitePollInterval is how often the dev server is probed while waiting.
 	vitePollInterval = 250 * time.Millisecond
 )
+
+// viteDevArgs builds the npm arguments that launch the dev server.
+//
+// --strictPort makes Vite fail instead of silently moving to the next free
+// port. Without it, a port-3000 squatter would leave Vite alive on 3001 while
+// the readiness probe succeeded against the unrelated process, so the sandbox
+// would report ready while serving somebody else's content. Everything after
+// the bare "--" is forwarded by npm to Vite itself.
+func viteDevArgs() []string {
+	return []string{"run", "dev", "--", "--host", viteHost, "--port", vitePort, "--strictPort"}
+}
 
 // ViteServer is a running Vite dev server. It owns the single permitted
 // exec.Cmd.Wait call, exposing the result over Exited so callers can both wait
