@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect, useRef } from "react";
 import { useParams, useRouter } from "next/navigation";
+import { apiUrl } from "../../../lib/api-url";
 
 interface Project {
   id: string;
@@ -78,7 +79,6 @@ export default function ProjectWorkspace() {
   }, [projectID, router]);
 
   const fetchProjectInfo = async (token: string) => {
-    const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
     try {
       const response = await fetch(`${apiUrl}/api/v1/projects/${projectID}`, {
         headers: {
@@ -101,7 +101,6 @@ export default function ProjectWorkspace() {
   };
 
   const initializeSandboxSession = async (token: string, pId: string) => {
-    const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
     const cachedSession = localStorage.getItem(`sandbox_session_${pId}`);
 
     let activeSession = null;
@@ -177,7 +176,6 @@ export default function ProjectWorkspace() {
     // Heartbeat loop
     const token = localStorage.getItem("amiable_token");
     if (!token) return;
-    const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
     const heartbeatInterval = setInterval(() => {
       fetch(`${apiUrl}/api/sessions/heartbeat`, {
         method: "POST",

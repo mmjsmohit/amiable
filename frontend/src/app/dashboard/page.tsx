@@ -2,6 +2,7 @@
 
 import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
+import { apiUrl } from "../../lib/api-url";
 
 interface Project {
   id: string;
@@ -37,7 +38,6 @@ export default function Dashboard() {
   }, [router]);
 
   const fetchProjects = async (token: string) => {
-    const apiUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
     try {
       const response = await fetch(`${apiUrl}/api/v1/projects`, {
         headers: {
@@ -64,8 +64,6 @@ export default function Dashboard() {
     setError("");
 
     const token = localStorage.getItem("amiable_token");
-    const apiUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
-
     try {
       const response = await fetch(`${apiUrl}/api/v1/projects`, {
         method: "POST",
@@ -114,7 +112,6 @@ export default function Dashboard() {
     }
 
     const token = localStorage.getItem("amiable_token");
-    const apiUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
     try {
       const response = await fetch(`${apiUrl}/api/v1/projects/${projectId}`, {

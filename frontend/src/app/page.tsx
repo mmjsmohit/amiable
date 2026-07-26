@@ -2,6 +2,7 @@
 
 import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
+import { apiUrl } from "../lib/api-url";
 
 export default function AuthPage() {
   const router = useRouter();
@@ -24,7 +25,6 @@ export default function AuthPage() {
     setError("");
     setLoading(true);
 
-    const apiUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
     const endpoint = isLogin ? "/api/v1/signin" : "/api/v1/signup";
 
     try {
