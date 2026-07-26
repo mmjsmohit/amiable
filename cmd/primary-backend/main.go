@@ -128,5 +128,18 @@ func main() {
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		log.Printf("Server forced to shutdown: %v\n", err)
 	}
+
+	// Orphaned-claim cleanup runs detached from the request that triggered it, so
+	// it can still be mid-delete (or mid-retry-sleep) after the handlers have
+	// drained. Exiting now would abandon it and leak the very SandboxClaim the
+	// cleanup exists to release — permanently removing a member from the warm
+	// pool. Wait for it under its own budget, generous enough to cover the retry
+	// schedule but bounded so a wedged API server cannot block termination.
+	cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancelCleanup()
+	if !handlers.ShutdownClaimCleanup(cleanupCtx) {
+		log.Println("WARNING: orphaned SandboxClaim cleanup did not finish before shutdown; see the error log for claims to delete manually")
+	}
+
 	log.Println("Server exited cleanly.")
 }

@@ -100,6 +100,14 @@ type bindRecorder struct {
 	body      map[string]string
 	verified  bool
 	verifyErr error
+
+	// reconcileProject is what GET /api/v1/project reports, i.e. what the
+	// sandbox claims it is bound to when the primary backend asks after an
+	// ambiguous bind. "" means unbound.
+	reconcileProject string
+
+	// reconcileCalls counts the reconcile probes.
+	reconcileCalls atomic.Int32
 }
 
 // snapshot returns the last recorded request.
@@ -119,6 +127,19 @@ func newBindServer(t *testing.T, status int) (*httptest.Server, *bindRecorder) {
 	rec := &bindRecorder{}
 	verifier := bindauth.NewVerifier(testBindSecret)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// GET is the reconcile probe the primary backend uses to resolve an
+		// ambiguous bind, not a bind attempt; answer it separately.
+		if r.Method == http.MethodGet {
+			rec.reconcileCalls.Add(1)
+			rec.mu.Lock()
+			project := rec.reconcileProject
+			rec.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprintf(w, `{"project_id":%q}`, project)
+			return
+		}
+
 		rec.calls.Add(1)
 		body, _ := io.ReadAll(r.Body)
 
@@ -130,6 +151,13 @@ func newBindServer(t *testing.T, status int) (*httptest.Server, *bindRecorder) {
 		rec.body = nil
 		_ = json.Unmarshal(body, &rec.body)
 		rec.verifyErr = verifier.Verify(
+			bindauth.Request{
+				Method:    r.Method,
+				Path:      r.URL.Path,
+				SandboxID: r.Header.Get("X-Sandbox-ID"),
+				Namespace: r.Header.Get("X-Sandbox-Namespace"),
+				Port:      r.Header.Get("X-Sandbox-Port"),
+			},
 			r.Header.Get(bindauth.TimestampHeader),
 			r.Header.Get(bindauth.SignatureHeader),
 			body,
@@ -138,10 +166,17 @@ func newBindServer(t *testing.T, status int) (*httptest.Server, *bindRecorder) {
 		rec.verified = rec.verifyErr == nil
 		rec.mu.Unlock()
 
-		w.WriteHeader(status)
+		// The real agent answers every error as JSON (writeJSONError); the
+		// Content-Type is how the primary backend tells an agent rejection from
+		// one the Sandbox Router synthesised in plain text, which is what decides
+		// whether releasing the claim is safe.
 		if status >= 400 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
 			w.Write([]byte(`{"error":"nope"}`))
+			return
 		}
+		w.WriteHeader(status)
 	}))
 	t.Cleanup(srv.Close)
 	return srv, rec
@@ -240,12 +275,15 @@ func TestProvisionSessionBindsProject(t *testing.T) {
 	}
 }
 
-// TestProvisionSessionDeletesClaimWhenBindFails asserts a failed bind does not
-// leak the claim (which would hold a warm pool member hostage forever), and that
-// no session is registered.
+// TestProvisionSessionDeletesClaimWhenBindFails asserts a bind the sandbox
+// definitively rejected does not leak the claim (which would hold a warm pool
+// member hostage forever), and that no session is registered.
+//
+// 400 from the agent is the unambiguous case: the agent answered, and it refused
+// the payload before touching any state, so the sandbox is provably unbound.
 func TestProvisionSessionDeletesClaimWhenBindFails(t *testing.T) {
 	handlers, _, _, _ := setupTest(t)
-	router, rec := newBindServer(t, http.StatusConflict)
+	router, rec := newBindServer(t, http.StatusBadRequest)
 
 	handlers.config.GatewayURL = router.URL
 	attacher := &fakeAttacher{sandboxName: "sb-warm-2"}
@@ -272,6 +310,291 @@ func TestProvisionSessionDeletesClaimWhenBindFails(t *testing.T) {
 	defer handlers.sessionsMu.RUnlock()
 	if len(handlers.sessions) != 0 {
 		t.Errorf("no session should be registered after a failed bind, got %d", len(handlers.sessions))
+	}
+}
+
+// TestProvisionSessionKeepsClaimWhenBindOutcomeIsUnknown is the regression guard
+// for the destructive case: a sandbox that executed the bind and started
+// bootstrap, but whose response never came back.
+//
+// The stub below records the project exactly like the agent does and then hangs
+// up before the 202 reaches the primary backend, which is indistinguishable on
+// the wire from a sandbox that never saw the request. Deleting the claim here
+// destroys a live sandbox that is busy building somebody's workspace — and under
+// an exhausted block storage quota the pool member it destroys may be
+// unreplaceable. A retained claim is recoverable by hand; that is not.
+func TestProvisionSessionKeepsClaimWhenBindOutcomeIsUnknown(t *testing.T) {
+	var bound atomic.Int32
+	router := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			// The sandbox truthfully reports the binding it accepted.
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"project_id":"proj-lost-response","status":"bootstrapping"}`))
+			return
+		}
+		// Accept the bind (this is the state change that must not be thrown
+		// away), then drop the connection before answering.
+		bound.Add(1)
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			t.Error("test server does not support hijacking")
+			return
+		}
+		conn, _, err := hijacker.Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		conn.Close()
+	}))
+	defer router.Close()
+
+	handlers, _, _, _ := setupTest(t)
+	handlers.config.GatewayURL = router.URL
+	attacher := &fakeAttacher{sandboxName: "sb-warm-lost"}
+	handlers.attacher = attacher
+	handlers.bindClient = router.Client()
+
+	if _, err := handlers.provisionSession(context.Background(), "proj-lost-response"); err != nil {
+		t.Fatalf("the sandbox reported itself bound, so provisioning should succeed: %v", err)
+	}
+	handlers.WaitForClaimCleanup()
+
+	if got := bound.Load(); got == 0 {
+		t.Fatal("test precondition: the stub sandbox never accepted a bind")
+	}
+	if deleted := attacher.deletedClaims(); len(deleted) != 0 {
+		t.Fatalf("deleted claims = %v; a sandbox that accepted the bind must never be destroyed", deleted)
+	}
+}
+
+// TestProvisionSessionKeepsClaimWhenReconcileIsUnavailable covers the same
+// ambiguity when the sandbox cannot be reached at all to resolve it. With no
+// answer either way there is no proof the bind did not land, so the conservative
+// reading applies: keep the claim and fail the request.
+func TestProvisionSessionKeepsClaimWhenReconcileIsUnavailable(t *testing.T) {
+	router := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Plain text, i.e. exactly what the Sandbox Router synthesises when it
+		// cannot reach a sandbox. It says nothing about whether the agent ever
+		// saw the request.
+		http.Error(w, "Bad Gateway", http.StatusBadGateway)
+	}))
+	defer router.Close()
+
+	handlers, _, _, _ := setupTest(t)
+	handlers.config.GatewayURL = router.URL
+	attacher := &fakeAttacher{sandboxName: "sb-warm-unreachable"}
+	handlers.attacher = attacher
+	handlers.bindClient = router.Client()
+
+	if _, err := handlers.provisionSession(context.Background(), "proj-unreachable"); err == nil {
+		t.Fatal("provisionSession should fail when the bind never succeeded")
+	}
+	handlers.WaitForClaimCleanup()
+
+	if deleted := attacher.deletedClaims(); len(deleted) != 0 {
+		t.Fatalf("deleted claims = %v; an unresolvable bind outcome must retain the claim", deleted)
+	}
+	handlers.sessionsMu.RLock()
+	defer handlers.sessionsMu.RUnlock()
+	if len(handlers.sessions) != 0 {
+		t.Errorf("no session should be registered after a failed bind, got %d", len(handlers.sessions))
+	}
+}
+
+// TestProvisionSessionKeepsClaimWhenSandboxIsBoundElsewhere asserts a 409 does
+// not release the claim. The sandbox already belongs to another project, so its
+// claim is that project's reservation; deleting it would tear down somebody
+// else's live workspace.
+func TestProvisionSessionKeepsClaimWhenSandboxIsBoundElsewhere(t *testing.T) {
+	handlers, _, _, _ := setupTest(t)
+	router, rec := newBindServer(t, http.StatusConflict)
+	rec.mu.Lock()
+	rec.reconcileProject = "someone-elses-project"
+	rec.mu.Unlock()
+
+	handlers.config.GatewayURL = router.URL
+	attacher := &fakeAttacher{sandboxName: "sb-warm-taken"}
+	handlers.attacher = attacher
+	handlers.bindClient = router.Client()
+
+	if _, err := handlers.provisionSession(context.Background(), "proj-late"); err == nil {
+		t.Fatal("provisionSession should fail when the sandbox is bound elsewhere")
+	}
+	handlers.WaitForClaimCleanup()
+
+	if deleted := attacher.deletedClaims(); len(deleted) != 0 {
+		t.Fatalf("deleted claims = %v; a sandbox bound to another project must be left alone", deleted)
+	}
+	// A 4xx is definitive, so the bind itself must not be retried.
+	if got := rec.calls.Load(); got != 1 {
+		t.Errorf("bind calls = %d, want 1 (4xx must not be retried)", got)
+	}
+}
+
+// TestClassifyBindFailure pins down the release decision directly, because
+// getting it wrong in either direction is costly: too eager deletes a live
+// sandbox, too shy leaks a warm pool member.
+func TestClassifyBindFailure(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bindOutcome
+	}{
+		{
+			name: "transport error proves nothing",
+			err:  fmt.Errorf("bind request failed: %w", context.DeadlineExceeded),
+			want: bindOutcomeUnknown,
+		},
+		{
+			name: "cancellation proves nothing",
+			err:  fmt.Errorf("bind cancelled: %w", context.Canceled),
+			want: bindOutcomeUnknown,
+		},
+		{
+			name: "agent 400 rejected the payload before touching state",
+			err:  &bindStatusError{status: http.StatusBadRequest, fromAgent: true},
+			want: bindOutcomeRejected,
+		},
+		{
+			name: "agent 401 refused the signature",
+			err:  &bindStatusError{status: http.StatusUnauthorized, fromAgent: true},
+			want: bindOutcomeRejected,
+		},
+		{
+			name: "agent 413 refused an oversized body",
+			err:  &bindStatusError{status: http.StatusRequestEntityTooLarge, fromAgent: true},
+			want: bindOutcomeRejected,
+		},
+		{
+			name: "agent 503 has no bind secret configured",
+			err:  &bindStatusError{status: http.StatusServiceUnavailable, fromAgent: true},
+			want: bindOutcomeRejected,
+		},
+		{
+			// The router answers 400 in plain text when it cannot resolve a
+			// sandbox ID; the agent may never have seen the request.
+			name: "router-synthesised 400 proves nothing",
+			err:  &bindStatusError{status: http.StatusBadRequest, fromAgent: false},
+			want: bindOutcomeUnknown,
+		},
+		{
+			name: "router 503 proves nothing",
+			err:  &bindStatusError{status: http.StatusServiceUnavailable, fromAgent: false},
+			want: bindOutcomeUnknown,
+		},
+		{
+			// The claim belongs to whichever project holds the binding.
+			name: "409 already bound elsewhere must retain the claim",
+			err:  &bindStatusError{status: http.StatusConflict, fromAgent: true},
+			want: bindOutcomeUnknown,
+		},
+		{
+			name: "500 may have partially applied",
+			err:  &bindStatusError{status: http.StatusInternalServerError, fromAgent: true},
+			want: bindOutcomeUnknown,
+		},
+		{
+			name: "502 from the router proves nothing",
+			err:  &bindStatusError{status: http.StatusBadGateway, fromAgent: false},
+			want: bindOutcomeUnknown,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := classifyBindFailure(tc.err); got != tc.want {
+				t.Fatalf("classifyBindFailure = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestReconcileBinding covers the probe that turns an ambiguous bind into a
+// decision.
+func TestReconcileBinding(t *testing.T) {
+	tests := []struct {
+		name       string
+		status     int
+		body       string
+		want       string
+		wantErr    bool
+		wantMethod string
+	}{
+		{name: "unbound", status: http.StatusOK, body: `{"project_id":""}`, want: ""},
+		{name: "bound", status: http.StatusOK, body: `{"project_id":"proj-1"}`, want: "proj-1"},
+		{name: "non-200 is an error", status: http.StatusBadGateway, body: "Bad Gateway", wantErr: true},
+		{name: "unparseable body is an error", status: http.StatusOK, body: "not json", wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotMethod, gotSandbox string
+			router := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotMethod = r.Method
+				gotSandbox = r.Header.Get("X-Sandbox-ID")
+				w.WriteHeader(tc.status)
+				w.Write([]byte(tc.body))
+			}))
+			defer router.Close()
+
+			handlers, _, _, _ := setupTest(t)
+			handlers.config.GatewayURL = router.URL
+			handlers.bindClient = router.Client()
+
+			got, err := handlers.reconcileBinding("sb-probe")
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected an error, got project %q", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("reconcileBinding: %v", err)
+			}
+			if got != tc.want {
+				t.Errorf("project = %q, want %q", got, tc.want)
+			}
+			if gotMethod != http.MethodGet {
+				t.Errorf("method = %q, want GET", gotMethod)
+			}
+			// The probe has to be routed to the same sandbox the bind was aimed
+			// at, or it answers about the wrong one.
+			if gotSandbox != "sb-probe" {
+				t.Errorf("X-Sandbox-ID = %q, want sb-probe", gotSandbox)
+			}
+		})
+	}
+}
+
+// TestReconcileBindingUsesItsOwnContext asserts the probe still runs after the
+// caller's context is gone. That is the whole point of it: the case it exists for
+// is a cancelled or timed-out bind, and reusing the caller's context would make
+// it fail instantly and force the conservative "unknown" answer every time.
+func TestReconcileBindingUsesItsOwnContext(t *testing.T) {
+	router := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"project_id":"proj-1"}`))
+	}))
+	defer router.Close()
+
+	handlers, _, _, _ := setupTest(t)
+	handlers.config.GatewayURL = router.URL
+	handlers.bindClient = router.Client()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	// reconcileBinding takes no context by design; assert it is unaffected by a
+	// cancelled ambient one.
+	if ctx.Err() == nil {
+		t.Fatal("test precondition: context should be cancelled")
+	}
+	got, err := handlers.reconcileBinding("sb-probe")
+	if err != nil {
+		t.Fatalf("reconcileBinding after cancellation: %v", err)
+	}
+	if got != "proj-1" {
+		t.Errorf("project = %q, want proj-1", got)
 	}
 }
 
@@ -307,13 +630,24 @@ func TestProvisionSessionDeletesClaimWhenAttachFails(t *testing.T) {
 //
 // The fake deleter here refuses any already-cancelled context, exactly like a
 // real Kubernetes delete, so this only passes if cleanup runs on a fresh context.
+//
+// A cancelled bind is ambiguous on its own, so the sandbox is asked what it is
+// bound to; here it answers "nothing", which is the positive proof that makes
+// releasing the claim safe. That reconcile probe also has to run on its own
+// context, or it would fail instantly for the same reason.
 func TestClaimCleanupSurvivesRequestCancellation(t *testing.T) {
 	handlers, _, _, _ := setupTest(t)
 
-	// A router that never answers, so the bind fails because the request context
-	// is cancelled out from under it rather than on a status code.
+	// A router whose bind never answers, so the bind fails because the request
+	// context is cancelled out from under it rather than on a status code. The
+	// reconcile probe (GET) still answers, reporting the sandbox as unbound.
 	blocked := make(chan struct{})
 	router := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"project_id":""}`))
+			return
+		}
 		<-blocked
 	}))
 	defer func() {
@@ -354,7 +688,7 @@ func TestClaimCleanupSurvivesRequestCancellation(t *testing.T) {
 // pool member out of circulation.
 func TestClaimCleanupRetriesTransientDeleteFailures(t *testing.T) {
 	handlers, _, _, _ := setupTest(t)
-	router, _ := newBindServer(t, http.StatusConflict)
+	router, _ := newBindServer(t, http.StatusBadRequest)
 
 	handlers.config.GatewayURL = router.URL
 	attacher := &fakeAttacher{
@@ -486,9 +820,14 @@ func TestBindRefusesToSendUnsignedRequest(t *testing.T) {
 	handlers.bindClient = router.Client()
 	handlers.bindSigner = bindauth.NewSigner("")
 
-	err := handlers.bindProjectToSandbox(context.Background(), "sb-1", "proj-1")
+	outcome, err := handlers.bindProjectToSandbox(context.Background(), "sb-1", "proj-1")
 	if err == nil || !strings.Contains(err.Error(), "SANDBOX_BIND_SECRET") {
 		t.Fatalf("expected a SANDBOX_BIND_SECRET error, got %v", err)
+	}
+	// Nothing left the process, so the sandbox is provably still unbound and its
+	// claim can be released rather than leaked.
+	if !outcome.releasable() {
+		t.Error("an unsent bind must be releasable")
 	}
 	if got := calls.Load(); got != 0 {
 		t.Errorf("bind requests sent = %d, want 0 (nothing may go out unsigned)", got)
@@ -511,7 +850,14 @@ func TestBindSignsEveryAttemptFreshly(t *testing.T) {
 		ts := r.Header.Get(bindauth.TimestampHeader)
 
 		// Every attempt, including the retries, must carry a valid signature.
-		if err := verifier.Verify(ts, r.Header.Get(bindauth.SignatureHeader), body, time.Now()); err != nil {
+		routed := bindauth.Request{
+			Method:    r.Method,
+			Path:      r.URL.Path,
+			SandboxID: r.Header.Get("X-Sandbox-ID"),
+			Namespace: r.Header.Get("X-Sandbox-Namespace"),
+			Port:      r.Header.Get("X-Sandbox-Port"),
+		}
+		if err := verifier.Verify(routed, ts, r.Header.Get(bindauth.SignatureHeader), body, time.Now()); err != nil {
 			t.Errorf("attempt %d was not correctly signed: %v", calls.Load()+1, err)
 		}
 		mu.Lock()
@@ -529,7 +875,7 @@ func TestBindSignsEveryAttemptFreshly(t *testing.T) {
 	handlers.config.GatewayURL = router.URL
 	handlers.bindClient = router.Client()
 
-	if err := handlers.bindProjectToSandbox(context.Background(), "sb-1", "proj-1"); err != nil {
+	if _, err := handlers.bindProjectToSandbox(context.Background(), "sb-1", "proj-1"); err != nil {
 		t.Fatalf("bind should succeed after retries: %v", err)
 	}
 
@@ -558,7 +904,7 @@ func TestBindRetriesTransientFailures(t *testing.T) {
 	handlers.config.GatewayURL = router.URL
 	handlers.bindClient = router.Client()
 
-	if err := handlers.bindProjectToSandbox(context.Background(), "sb-1", "proj-1"); err != nil {
+	if _, err := handlers.bindProjectToSandbox(context.Background(), "sb-1", "proj-1"); err != nil {
 		t.Fatalf("bind should succeed after retries: %v", err)
 	}
 	if got := calls.Load(); got != 3 {
@@ -572,9 +918,12 @@ func TestBindRequiresGatewayURL(t *testing.T) {
 	handlers, _, _, _ := setupTest(t)
 	handlers.config.GatewayURL = ""
 
-	err := handlers.bindProjectToSandbox(context.Background(), "sb-1", "proj-1")
+	outcome, err := handlers.bindProjectToSandbox(context.Background(), "sb-1", "proj-1")
 	if err == nil || !strings.Contains(err.Error(), "GATEWAY_URL") {
 		t.Fatalf("expected a GATEWAY_URL error, got %v", err)
+	}
+	if !outcome.releasable() {
+		t.Error("an unsent bind must be releasable")
 	}
 }
 
@@ -583,11 +932,15 @@ func TestBindValidatesArguments(t *testing.T) {
 	handlers, _, _, _ := setupTest(t)
 	handlers.config.GatewayURL = "http://router.invalid"
 
-	if err := handlers.bindProjectToSandbox(context.Background(), "", "proj-1"); err == nil {
+	if outcome, err := handlers.bindProjectToSandbox(context.Background(), "", "proj-1"); err == nil {
 		t.Error("expected an error for an empty sandbox name")
+	} else if !outcome.releasable() {
+		t.Error("nothing was sent, so the claim must be releasable")
 	}
-	if err := handlers.bindProjectToSandbox(context.Background(), "sb-1", ""); err == nil {
+	if outcome, err := handlers.bindProjectToSandbox(context.Background(), "sb-1", ""); err == nil {
 		t.Error("expected an error for an empty project id")
+	} else if !outcome.releasable() {
+		t.Error("nothing was sent, so the claim must be releasable")
 	}
 }
 

@@ -60,46 +60,96 @@ workspacez=$(curl --silent --output /dev/null --write-out '%{http_code}' "$agent
 
 # The bind endpoint is reachable through the public, unauthenticated Sandbox
 # Router, and binding decides whose workspace this sandbox downloads from S3.
-# An unsigned bind must be refused.
+# An unsigned bind must be refused. Route it by header, the way the primary
+# backend does, so this exercises the same path a real bind takes.
 unsigned=$(curl --silent --output /dev/null --write-out '%{http_code}' \
   -X POST -H 'Content-Type: application/json' \
-  --data "{\"project_id\":\"$smoke_project\"}" "$agent/api/v1/project")
+  -H "X-Sandbox-ID: $sandbox" -H 'X-Sandbox-Namespace: default' -H 'X-Sandbox-Port: 5000' \
+  --data "{\"project_id\":\"$smoke_project\"}" "https://$ROUTER_DOMAIN/api/v1/project")
 [[ "$unsigned" == 401 ]] || { printf 'Unsigned bind returned %s, want 401.\n' "$unsigned" >&2; exit 1; }
 
-# Now bind for real, signed the way the primary backend signs it: HMAC-SHA256 of
-# "<unix-timestamp>.<hex sha256 of body>" over the shared secret. The secret is
-# read out of the cluster Secret the sandbox itself is injected from, so the two
-# sides cannot drift, and it is passed to python3 through the environment rather
-# than argv so it never appears in the process table.
+# Now bind for real, signed exactly the way internal/bindauth signs it: HMAC-SHA256
+# over a versioned, length-prefixed canonical string covering the scheme version,
+# method, path, the router's sandbox/namespace/port routing triple, the timestamp
+# and the body hash. Signing the routing triple is what stops a captured bind from
+# being replayed against a different sandbox, so it has to be reproduced here
+# field-for-field; a mismatch fails closed with a 401 rather than binding anything.
+#
+# The secret is read out of the cluster Secret the sandbox itself is injected
+# from, so the two sides cannot drift, and it is passed to python3 through the
+# environment rather than argv so it never appears in the process table.
 SANDBOX_BIND_SECRET=$(kubectl get secret amiable-secrets -n default -o jsonpath='{.data.sandbox-bind-secret}' | base64 -d)
 [[ -n "$SANDBOX_BIND_SECRET" ]] || { printf 'amiable-secrets has no sandbox-bind-secret; binds cannot be authenticated.\n' >&2; exit 1; }
 export SANDBOX_BIND_SECRET
 
 bind_body="{\"project_id\":\"$smoke_project\"}"
-read -r bind_ts bind_sig < <(BIND_BODY="$bind_body" python3 - <<'PY'
+read -r bind_ts bind_sig < <(BIND_BODY="$bind_body" BIND_SANDBOX="$sandbox" python3 - <<'PY'
 import hashlib, hmac, os, time
 secret = os.environ["SANDBOX_BIND_SECRET"].encode()
 body = os.environ["BIND_BODY"].encode()
 ts = str(int(time.time()))
-canonical = f"{ts}.{hashlib.sha256(body).hexdigest()}".encode()
+fields = [
+    "amiable-bind-v1",
+    "POST",
+    "/api/v1/project",
+    os.environ["BIND_SANDBOX"],
+    "default",
+    "5000",
+    ts,
+    hashlib.sha256(body).hexdigest(),
+]
+canonical = "".join(f"{len(f)}:{f}\n" for f in fields).encode()
 print(ts, hmac.new(secret, canonical, hashlib.sha256).hexdigest())
 PY
 )
 
+# Routed by header, not subdomain: the signature covers X-Sandbox-ID, and the
+# agent refuses a bind that arrives without it precisely because a
+# subdomain-routed request's signature would cover an empty ID and stay re-aimable.
 bind_status=$(curl --silent --output /dev/null --write-out '%{http_code}' \
   -X POST -H 'Content-Type: application/json' \
+  -H "X-Sandbox-ID: $sandbox" -H 'X-Sandbox-Namespace: default' -H 'X-Sandbox-Port: 5000' \
   -H "X-Amiable-Bind-Timestamp: $bind_ts" \
   -H "X-Amiable-Bind-Signature: $bind_sig" \
-  --data "$bind_body" "$agent/api/v1/project")
+  --data "$bind_body" "https://$ROUTER_DOMAIN/api/v1/project")
 # 202 = binding accepted and bootstrap started, 200 = already bound to this
 # project (a retried smoke run against a sandbox that is still around).
 [[ "$bind_status" == 202 || "$bind_status" == 200 ]] || { printf 'Signed bind returned %s, want 202 or 200.\n' "$bind_status" >&2; exit 1; }
 
+# A signature is issued for ONE sandbox. Replaying this exact request against
+# another pool member must fail, or a captured bind could burn pool members and
+# hand out extra copies of a project's workspace. Only assert it when the pool has
+# a second, still-unclaimed member to aim at.
+for other in "${warm_names[@]}"; do
+  [[ "$other" == "$sandbox" ]] && continue
+  replayed=$(curl --silent --output /dev/null --write-out '%{http_code}' \
+    -X POST -H 'Content-Type: application/json' \
+    -H "X-Sandbox-ID: $other" -H 'X-Sandbox-Namespace: default' -H 'X-Sandbox-Port: 5000' \
+    -H "X-Amiable-Bind-Timestamp: $bind_ts" \
+    -H "X-Amiable-Bind-Signature: $bind_sig" \
+    --data "$bind_body" "https://$ROUTER_DOMAIN/api/v1/project")
+  [[ "$replayed" == 401 ]] || { printf 'Bind signature replayed against sandbox %s returned %s, want 401.\n' "$other" "$replayed" >&2; exit 1; }
+  break
+done
+
 # Bootstrap (S3 rehydrate or scaffold, npm install, Vite) runs in the background
-# and is budgeted at 5 minutes per attempt, so poll rather than assume. A
-# terminal failure publishes bootstrap_error and answers without Retry-After, so
-# stop immediately instead of polling out the whole window.
-deadline=$(( $(date +%s) + 600 ))
+# and retries, so poll rather than assume. The deadline must cover the WHOLE
+# server-side budget or a sandbox that is still behaving exactly as configured
+# gets failed here and triggers a rollback:
+#
+#   bootstrapAttempts (3) x bootstrapTimeout (5m) + 2 x bootstrapRetryDelay (10s)
+#
+# which is 15m20s, plus margin for routing and the poll interval. Keep this in
+# step with cmd/secondary-backend/server.go; test-automation.sh asserts it covers
+# the configured attempts.
+bootstrap_attempts=3
+bootstrap_timeout_s=300
+bootstrap_retry_delay_s=10
+bootstrap_budget_s=$(( bootstrap_attempts * bootstrap_timeout_s + (bootstrap_attempts - 1) * bootstrap_retry_delay_s ))
+# A terminal failure publishes bootstrap_error and answers without Retry-After,
+# so the loop below stops immediately instead of polling out the whole window;
+# the margin is only ever spent on a bootstrap that is genuinely still working.
+deadline=$(( $(date +%s) + bootstrap_budget_s + 120 ))
 until [[ "$(curl --silent --output /dev/null --write-out '%{http_code}' "$agent/workspacez")" == 200 ]]; do
   status=$(curl --fail --silent --show-error "$agent/api/v1/status" || echo '{}')
   if bootstrap_error=$(jq -er '.bootstrap_error' <<<"$status" 2>/dev/null); then

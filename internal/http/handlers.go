@@ -87,7 +87,14 @@ type Handlers struct {
 
 	// cleanupWG tracks in-flight orphaned-claim deletions, which run detached
 	// from the request that triggered them (see releaseClaim).
-	cleanupWG sync.WaitGroup
+	//
+	// cleanupMu guards cleanupClosed, which is set once WaitForClaimCleanup
+	// starts waiting. After that no new cleanup may be registered: WaitGroup.Add
+	// concurrent with Wait is a data race, and a forced HTTP shutdown can leave a
+	// handler running long enough to try.
+	cleanupMu     sync.Mutex
+	cleanupClosed bool
+	cleanupWG     sync.WaitGroup
 }
 
 func NewHandlers(
@@ -424,6 +431,106 @@ func (h *Handlers) ResumeSession(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte(`{"status":"resumed"}`))
 }
 
+// RetryWorkspace implements POST /api/sessions/retry-workspace: reissue the
+// signed bind to the sandbox a session already holds, so a terminally failed
+// workspace bootstrap can be retried.
+//
+// This is the recovery action the sandbox's "failed" state advertises. Without
+// it that state was a dead end: the sandbox keeps its project reservation on
+// purpose (so a half-built workspace can only ever be finished for the project it
+// already belongs to), and only a repeat bind for the SAME project re-enters
+// Rebind and restarts bootstrap. Reloading the page does not do that — it resumes
+// the cached session, which only flips the Sandbox operating mode — so a failed
+// bootstrap used to hold a warm pool member with no way out.
+//
+// It deliberately does NOT allocate a different sandbox. Doing so would abandon
+// the failed claim (leaking a pool member) and would move the project to a
+// sandbox whose volume does not already hold its partial workspace, discarding
+// the same-project volume-safety property the retained reservation buys.
+func (h *Handlers) RetryWorkspace(w http.ResponseWriter, r *http.Request) {
+	if h.attacher == nil {
+		writeJSONError(w, http.StatusInternalServerError, "sandbox client not initialized")
+		return
+	}
+
+	userID, err := auth.GetUserIDFromContext(r.Context())
+	if err != nil {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	var req struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if req.SessionID == "" {
+		writeJSONError(w, http.StatusBadRequest, "session_id is required")
+		return
+	}
+
+	h.sessionsMu.RLock()
+	session, exists := h.sessions[req.SessionID]
+	var projectID, sandboxID string
+	if exists {
+		projectID = session.ProjectID
+		sandboxID = session.SandboxID
+	}
+	h.sessionsMu.RUnlock()
+
+	if !exists {
+		writeJSONError(w, http.StatusNotFound, "session not found")
+		return
+	}
+
+	// Same ownership rule as CreateSession: the bind decides which project's
+	// workspace this sandbox rehydrates from S3, so the caller has to own it.
+	// Checking the session's project (not a client-supplied one) means a retry
+	// can never re-point a sandbox at a different project.
+	project, err := h.store.Queries.FindProjectByID(r.Context(), projectID)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "project not found")
+		return
+	}
+	if project.UserID != userID {
+		writeJSONError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+
+	// Re-send the same signed bind. The sandbox routes a repeat bind for the
+	// project it is already reserved for into Rebind, which restarts bootstrap
+	// after a terminal failure and is a no-op while one is already running or
+	// finished — so this is safe to call regardless of what the sandbox is doing.
+	if _, err := h.bindProjectToSandbox(r.Context(), sandboxID, projectID); err != nil {
+		slog.Error("failed to reissue bind for workspace retry",
+			"session", req.SessionID, "sandbox", sandboxID, "projectId", projectID, "error", err)
+		writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("failed to retry workspace bootstrap: %s", err.Error()))
+		return
+	}
+
+	// The sandbox stays in this session; only its bootstrap was restarted.
+	h.sessionsMu.Lock()
+	if s, ok := h.sessions[req.SessionID]; ok {
+		s.LastHeartbeat = h.clock()
+		s.Status = "running"
+	}
+	h.sessionsMu.Unlock()
+
+	slog.Info("reissued bind to retry workspace bootstrap",
+		"session", req.SessionID, "sandbox", sandboxID, "projectId", projectID)
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusAccepted)
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"status":     "retrying",
+		"session_id": req.SessionID,
+		"sandbox_id": sandboxID,
+		"project_id": projectID,
+	})
+}
+
 // Helper to patch the Sandbox operatingMode
 func (h *Handlers) SetSandboxOperatingMode(
 	ctx context.Context,
@@ -481,12 +588,22 @@ func (h *Handlers) provisionSession(ctx context.Context, projectID string) (*Ses
 		return nil, fmt.Errorf("failed to get sandbox handle: %w", err)
 	}
 
-	if err := h.bindProjectToSandbox(ctx, sandboxName, projectID); err != nil {
-		slog.Error("failed to bind project to sandbox, cleaning up claim",
-			"claim", claimName, "sandbox", sandboxName, "projectId", projectID, "error", err)
-		// Same leak-avoidance contract as above: an unbound sandbox is useless,
-		// so release the claim instead of holding a warm pool member hostage.
-		h.releaseClaim(claimName, "bind failed")
+	if outcome, err := h.bindProjectToSandbox(ctx, sandboxName, projectID); err != nil {
+		// Only release when the bind is PROVEN not to have happened. A transport
+		// error, a cancelled caller, or an ambiguous 5xx does not prove that: the
+		// sandbox can have recorded the project and started bootstrap before its
+		// response was lost, and deleting the claim then destroys a live sandbox
+		// that is busy building somebody's workspace. Under an exhausted block
+		// storage quota the pool member that is destroyed may be unreplaceable,
+		// whereas a retained claim is recoverable by hand. See bindOutcome.
+		if outcome.releasable() {
+			slog.Error("bind was rejected outright, cleaning up the claim",
+				"claim", claimName, "sandbox", sandboxName, "projectId", projectID, "error", err)
+			h.releaseClaim(claimName, "bind rejected")
+		} else {
+			slog.Error("bind outcome is unknown, retaining the claim rather than risk deleting a bound sandbox",
+				"claim", claimName, "sandbox", sandboxName, "projectId", projectID, "error", err)
+		}
 		return nil, err
 	}
 
@@ -543,7 +660,19 @@ func (h *Handlers) releaseClaim(claimName, reason string) {
 	}
 	namespace := h.config.Namespace
 
+	// Registering after shutdown has begun would race WaitForClaimCleanup's
+	// Wait, and the goroutine would in any case not be waited for. Log loudly
+	// instead: the operator needs to know this claim was never released.
+	h.cleanupMu.Lock()
+	if h.cleanupClosed {
+		h.cleanupMu.Unlock()
+		slog.Error("shutting down, cannot release orphaned SandboxClaim; it must be deleted manually",
+			"claim", claimName, "namespace", namespace, "reason", reason)
+		return
+	}
 	h.cleanupWG.Add(1)
+	h.cleanupMu.Unlock()
+
 	go func() {
 		defer h.cleanupWG.Done()
 
@@ -572,10 +701,43 @@ func (h *Handlers) releaseClaim(claimName, reason string) {
 }
 
 // WaitForClaimCleanup blocks until every in-flight orphaned-claim cleanup has
-// finished. Tests use it to assert cleanup happened; production uses it during
-// shutdown so a delete is not abandoned mid-flight.
+// finished, leaving further cleanup registrable afterwards. Tests use it to
+// assert that cleanup happened; production shutdown uses ShutdownClaimCleanup.
 func (h *Handlers) WaitForClaimCleanup() {
 	h.cleanupWG.Wait()
+}
+
+// ShutdownClaimCleanup closes cleanup registration and waits for the in-flight
+// deletions to finish, bounded by ctx.
+//
+// It exists because claim cleanup is deliberately detached from the request that
+// triggered it: without this, a SIGTERM arriving during a delete attempt (or one
+// of its retry sleeps) exits the process and abandons the delete, leaking
+// exactly the orphaned claim releaseClaim is there to prevent. It must be called
+// after the HTTP server has drained, so handlers have already registered
+// whatever cleanup they need.
+//
+// It reports whether cleanup finished. A false return means ctx expired first and
+// some claims may be orphaned; the per-claim error logs name them.
+func (h *Handlers) ShutdownClaimCleanup(ctx context.Context) bool {
+	h.cleanupMu.Lock()
+	h.cleanupClosed = true
+	h.cleanupMu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		h.cleanupWG.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		return true
+	case <-ctx.Done():
+		slog.Error("shutdown budget expired before orphaned-claim cleanup finished; some SandboxClaims may be leaked",
+			"namespace", h.config.Namespace, "error", ctx.Err())
+		return false
+	}
 }
 
 // claimSandbox creates a bare SandboxClaim against the warm pool.

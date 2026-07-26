@@ -424,8 +424,14 @@ func (s *agentServer) routes() *http.ServeMux {
 
 	// GET /workspacez -> workspace readiness: 200 only once the bound project's
 	// workspace has been rehydrated/scaffolded and Vite is up.
+	//
+	// It reports the full binding state, not just a boolean, because a terminal
+	// bootstrap failure must not be advertised as "come back in 5 seconds": a
+	// client following this endpoint would otherwise poll forever with no way to
+	// tell that nothing will ever change.
 	mux.HandleFunc("GET /workspacez", func(w http.ResponseWriter, r *http.Request) {
-		writeWorkspaceReadiness(w, s.workspaceReady())
+		_, state, bootstrapErr := s.bindingState()
+		writeWorkspaceReadiness(w, state, bootstrapErr)
 	})
 
 	return mux
@@ -435,17 +441,55 @@ func (s *agentServer) routes() *http.ServeMux {
 func (s *agentServer) handleBindProject(w http.ResponseWriter, r *http.Request) {
 	// Read the body ourselves: the signature covers the exact bytes, so it has
 	// to be verified before the payload is trusted enough to decode.
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxBindBodyBytes))
+	//
+	// Read one byte past the cap so an oversized body is *rejected* rather than
+	// silently truncated. io.LimitReader alone does not report that more bytes
+	// followed, which would mean the signature only ever covered the prefix that
+	// happened to fit — the unsigned tail would be discarded rather than
+	// refused, and "the signature covers the exact HTTP entity" would not be
+	// true.
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxBindBodyBytes+1))
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "failed to read request body")
 		return
 	}
+	if len(body) > maxBindBodyBytes {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "request body is too large")
+		return
+	}
 
-	// Authenticate first. This endpoint is reachable through the public,
+	// A bind must be routed by the X-Sandbox-* headers, not by subdomain.
+	//
+	// This is what makes signing the routing triple meaningful. The Sandbox
+	// Router picks its target from exactly these headers, so a request that
+	// arrives carrying X-Sandbox-ID: N was necessarily delivered to N — signing
+	// the header therefore binds the signature to the sandbox that receives it,
+	// and replaying it with a different ID fails the signature check below.
+	// Subdomain-routed requests arrive with no such header, so their signature
+	// would cover an empty ID and could be re-aimed at any sandbox by changing
+	// the hostname. Refuse them rather than verify something re-aimable.
+	//
+	// (This relies on the router being the only ingress to port 5000, which the
+	// template's managed NetworkPolicies enforce.)
+	routed := bindauth.Request{
+		Method:    r.Method,
+		Path:      r.URL.Path,
+		SandboxID: r.Header.Get("X-Sandbox-ID"),
+		Namespace: r.Header.Get("X-Sandbox-Namespace"),
+		Port:      r.Header.Get("X-Sandbox-Port"),
+	}
+	if routed.SandboxID == "" {
+		slog.Warn("rejected bind request that was not routed by X-Sandbox-ID", "remoteAddr", r.RemoteAddr)
+		writeJSONError(w, http.StatusBadRequest, "bind requests must be routed with the X-Sandbox-ID header")
+		return
+	}
+
+	// Authenticate. This endpoint is reachable through the public,
 	// unauthenticated Sandbox Router, and binding is what decides whose
 	// workspace this sandbox downloads from S3 and then serves over its equally
 	// unauthenticated file API. A missing secret rejects everything.
 	if err := s.bindVerifier.Verify(
+		routed,
 		r.Header.Get(bindauth.TimestampHeader),
 		r.Header.Get(bindauth.SignatureHeader),
 		body,
@@ -633,16 +677,35 @@ func writeProcessHealth(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte("OK"))
 }
 
-// writeWorkspaceReadiness renders the body used by /workspacez: 200
-// once bootstrap has completed for the bound project, 503 with a Retry-After
-// hint while it is still in progress (or has failed, or no project is bound).
-func writeWorkspaceReadiness(w http.ResponseWriter, ready bool) {
-	if !ready {
+// writeWorkspaceReadiness renders the body used by /workspacez, given the
+// binding state from bindingState:
+//
+//	ready         -> 200 OK
+//	failed        -> 503 FAILED, deliberately WITHOUT Retry-After
+//	otherwise     -> 503 BOOTSTRAPPING with Retry-After: 5
+//
+// The "failed" case is the point of taking a state rather than a boolean.
+// Bootstrap has exhausted its retries, so no amount of further polling will
+// change the answer; telling the client to retry every 5 seconds would leave it
+// spinning forever with no way to distinguish "not yet" from "never". The body
+// names the failure so an operator (or the deploy smoke test) can see why
+// without a second request.
+func writeWorkspaceReadiness(w http.ResponseWriter, state, bootstrapErr string) {
+	switch state {
+	case "ready":
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("OK"))
+	case "failed":
+		w.Header().Set("X-Workspace-State", "failed")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		if bootstrapErr != "" {
+			w.Write([]byte("FAILED: " + bootstrapErr))
+			return
+		}
+		w.Write([]byte("FAILED"))
+	default:
 		w.Header().Set("Retry-After", "5")
 		w.WriteHeader(http.StatusServiceUnavailable)
 		w.Write([]byte("BOOTSTRAPPING"))
-		return
 	}
-	w.WriteHeader(http.StatusOK)
-	w.Write([]byte("OK"))
 }

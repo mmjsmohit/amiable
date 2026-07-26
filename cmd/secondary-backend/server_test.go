@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -22,6 +23,12 @@ import (
 // bind endpoint fails closed without one, so every test that posts a bind has to
 // sign it.
 const testBindSecret = "test-bind-secret-0123456789"
+
+// testSandboxID is the sandbox the bind requests in these tests are routed to.
+// The signature covers the router's routing triple, so the headers that select
+// the target and the fields that are signed have to agree or the bind is a
+// forgery by construction.
+const testSandboxID = "sb-test-1"
 
 // stubProvider is a no-op llm.Provider; bind only needs one to be constructible.
 type stubProvider struct{}
@@ -454,8 +461,8 @@ func TestBindRequiresValidSignature(t *testing.T) {
 	}{
 		{"unsigned request", "", time.Now(), http.StatusUnauthorized},
 		{"signed with the wrong secret", "attacker-secret", time.Now(), http.StatusUnauthorized},
-		{"replayed outside the skew window", testBindSecret, time.Now().Add(-2 * bindauth.MaxSkew), http.StatusUnauthorized},
-		{"timestamp too far in the future", testBindSecret, time.Now().Add(2 * bindauth.MaxSkew), http.StatusUnauthorized},
+		{"replayed after the signature aged out", testBindSecret, time.Now().Add(-bindauth.MaxAge - time.Minute), http.StatusUnauthorized},
+		{"timestamp too far in the future", testBindSecret, time.Now().Add(2 * bindauth.MaxFutureSkew), http.StatusUnauthorized},
 	}
 
 	for _, tc := range tests {
@@ -479,12 +486,11 @@ func TestBindRequiresValidSignature(t *testing.T) {
 		// Sign one project ID, then swap the payload for another: an attacker who
 		// captured a legitimate bind must not be able to retarget it.
 		signed := `{"project_id":"proj-legit"}`
-		ts, sig, err := bindauth.NewSigner(testBindSecret).Sign([]byte(signed), time.Now())
+		req := newBindRequest(body)
+		ts, sig, err := bindauth.NewSigner(testBindSecret).Sign(bindRequestFor(req), []byte(signed), time.Now())
 		if err != nil {
 			t.Fatalf("Sign: %v", err)
 		}
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/project", strings.NewReader(body))
-		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set(bindauth.TimestampHeader, ts)
 		req.Header.Set(bindauth.SignatureHeader, sig)
 		w := httptest.NewRecorder()
@@ -500,6 +506,93 @@ func TestBindRequiresValidSignature(t *testing.T) {
 			t.Errorf("bootstrap calls = %d, want 0", got)
 		}
 	})
+
+	// A signature is issued for ONE sandbox. Replaying a captured bind against a
+	// different pool member would burn a second warm sandbox and hand out another
+	// copy of that project's workspace, so the routing triple is signed too.
+	t.Run("signature must cover the routing triple", func(t *testing.T) {
+		for _, header := range []string{"X-Sandbox-ID", "X-Sandbox-Namespace", "X-Sandbox-Port"} {
+			t.Run(header, func(t *testing.T) {
+				srv, rec := testServer(t, nil)
+				req := newBindRequest(body)
+				ts, sig, err := bindauth.NewSigner(testBindSecret).Sign(bindRequestFor(req), []byte(body), time.Now())
+				if err != nil {
+					t.Fatalf("Sign: %v", err)
+				}
+				// Re-aim the delivered request after signing it.
+				req.Header.Set(header, "re-aimed")
+				req.Header.Set(bindauth.TimestampHeader, ts)
+				req.Header.Set(bindauth.SignatureHeader, sig)
+				w := httptest.NewRecorder()
+				srv.routes().ServeHTTP(w, req)
+
+				if w.Code != http.StatusUnauthorized {
+					t.Fatalf("re-aimed %s: status = %d, want 401. Body: %s", header, w.Code, w.Body.String())
+				}
+				if pid, _ := srv.boundProject(); pid != "" {
+					t.Errorf("re-aimed bind bound the sandbox to %q", pid)
+				}
+				if got := rec.calls.Load(); got != 0 {
+					t.Errorf("bootstrap calls = %d, want 0", got)
+				}
+			})
+		}
+	})
+
+	// Signing the routing triple only means anything if the header is what
+	// selected the target. A subdomain-routed bind arrives with no header, so its
+	// signature would cover an empty ID and could be re-aimed by changing the
+	// hostname; refuse it instead of verifying something re-aimable.
+	t.Run("unrouted bind is refused before verification", func(t *testing.T) {
+		srv, rec := testServer(t, nil)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/project", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		ts, sig, err := bindauth.NewSigner(testBindSecret).Sign(bindRequestFor(req), []byte(body), time.Now())
+		if err != nil {
+			t.Fatalf("Sign: %v", err)
+		}
+		req.Header.Set(bindauth.TimestampHeader, ts)
+		req.Header.Set(bindauth.SignatureHeader, sig)
+		w := httptest.NewRecorder()
+		srv.routes().ServeHTTP(w, req)
+
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("unrouted bind: status = %d, want 400. Body: %s", w.Code, w.Body.String())
+		}
+		if pid, _ := srv.boundProject(); pid != "" {
+			t.Errorf("unrouted bind bound the sandbox to %q", pid)
+		}
+		if got := rec.calls.Load(); got != 0 {
+			t.Errorf("bootstrap calls = %d, want 0", got)
+		}
+	})
+}
+
+// TestBindRejectsOversizedBody asserts an over-cap body is refused rather than
+// truncated. io.LimitReader does not report that more bytes followed, so reading
+// only the cap would accept a request on the strength of a signed prefix and
+// silently discard an unsigned tail — "the signature covers the exact HTTP
+// entity" has to stay literally true. The body here is validly signed, so the
+// 413 can only come from the size check.
+func TestBindRejectsOversizedBody(t *testing.T) {
+	srv, rec := testServer(t, nil)
+
+	// A complete, signed JSON object padded past the cap with an ignored field.
+	body := `{"project_id":"proj-1","pad":"` + strings.Repeat("a", maxBindBodyBytes) + `"}`
+	if len(body) <= maxBindBodyBytes {
+		t.Fatalf("test body is %d bytes, want more than the %d-byte cap", len(body), maxBindBodyBytes)
+	}
+	w := postSignedBind(t, srv.routes(), body, testBindSecret, time.Now())
+
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413. Body: %s", w.Code, w.Body.String())
+	}
+	if pid, _ := srv.boundProject(); pid != "" {
+		t.Errorf("oversized bind bound the sandbox to %q", pid)
+	}
+	if got := rec.calls.Load(); got != 0 {
+		t.Errorf("bootstrap calls = %d, want 0", got)
+	}
 }
 
 // TestBindFailsClosedWithoutSecret asserts a sandbox deployed without the shared
@@ -698,30 +791,57 @@ func TestBindFromProjectIDEnv(t *testing.T) {
 func TestWriteWorkspaceReadiness(t *testing.T) {
 	tests := []struct {
 		name           string
-		ready          bool
+		state          string
+		bootstrapErr   string
 		wantStatus     int
 		wantBody       string
 		wantRetryAfter string
+		wantState      string
 	}{
 		{
+			name:           "unbound",
+			state:          "unbound",
+			wantStatus:     http.StatusServiceUnavailable,
+			wantBody:       "BOOTSTRAPPING",
+			wantRetryAfter: "5",
+		},
+		{
 			name:           "not ready during bootstrap",
-			ready:          false,
+			state:          "bootstrapping",
 			wantStatus:     http.StatusServiceUnavailable,
 			wantBody:       "BOOTSTRAPPING",
 			wantRetryAfter: "5",
 		},
 		{
 			name:       "ready after bootstrap",
-			ready:      true,
+			state:      "ready",
 			wantStatus: http.StatusOK,
 			wantBody:   "OK",
+		},
+		// A terminal failure must not be advertised as "come back in 5 seconds":
+		// bootstrap has exhausted its retries, so a client following Retry-After
+		// would poll forever with no way to tell "not yet" from "never".
+		{
+			name:         "terminal failure names the error and does not ask for a retry",
+			state:        "failed",
+			bootstrapErr: "npm install exited 1",
+			wantStatus:   http.StatusServiceUnavailable,
+			wantBody:     "FAILED: npm install exited 1",
+			wantState:    "failed",
+		},
+		{
+			name:       "terminal failure without a recorded error",
+			state:      "failed",
+			wantStatus: http.StatusServiceUnavailable,
+			wantBody:   "FAILED",
+			wantState:  "failed",
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
-			writeWorkspaceReadiness(rec, tc.ready)
+			writeWorkspaceReadiness(rec, tc.state, tc.bootstrapErr)
 
 			if rec.Code != tc.wantStatus {
 				t.Fatalf("status = %d, want %d", rec.Code, tc.wantStatus)
@@ -732,7 +852,46 @@ func TestWriteWorkspaceReadiness(t *testing.T) {
 			if got := rec.Header().Get("Retry-After"); got != tc.wantRetryAfter {
 				t.Fatalf("Retry-After = %q, want %q", got, tc.wantRetryAfter)
 			}
+			if got := rec.Header().Get("X-Workspace-State"); got != tc.wantState {
+				t.Fatalf("X-Workspace-State = %q, want %q", got, tc.wantState)
+			}
 		})
+	}
+}
+
+// TestWorkspacezReportsTerminalFailure is the end-to-end version of the case
+// above: after bootstrap exhausts its retries, /workspacez must say so on the
+// wire. A client that only ever sees 503 + Retry-After cannot distinguish a
+// sandbox that is still working from one that never will be, and was previously
+// told to poll forever.
+func TestWorkspacezReportsTerminalFailure(t *testing.T) {
+	srv, _ := testServer(t, func(ctx context.Context, projectID string) (*bootstrapResult, error) {
+		return nil, errors.New("rehydrate refused")
+	})
+	// Retry instantly: the point is the terminal state, not the backoff.
+	srv.retryDelay = time.Millisecond
+	mux := srv.routes()
+
+	if w := postBind(t, mux, `{"project_id":"proj-1"}`); w.Code != http.StatusAccepted {
+		t.Fatalf("bind: status = %d, want 202. Body: %s", w.Code, w.Body.String())
+	}
+	waitFor(t, func() bool {
+		_, state, _ := srv.bindingState()
+		return state == "failed"
+	}, "bootstrap to fail terminally")
+
+	w := get(t, mux, "/workspacez")
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", w.Code)
+	}
+	if got := w.Header().Get("X-Workspace-State"); got != "failed" {
+		t.Errorf("X-Workspace-State = %q, want %q", got, "failed")
+	}
+	if got := w.Header().Get("Retry-After"); got != "" {
+		t.Errorf("Retry-After = %q, want it absent after a terminal failure", got)
+	}
+	if got := w.Body.String(); !strings.Contains(got, "rehydrate refused") {
+		t.Errorf("body = %q, want it to name the bootstrap failure", got)
 	}
 }
 
@@ -757,10 +916,9 @@ func postBind(t *testing.T, h http.Handler, body string) *httptest.ResponseRecor
 // time, so tests can forge, stale-date and omit signatures.
 func postSignedBind(t *testing.T, h http.Handler, body, secret string, at time.Time) *httptest.ResponseRecorder {
 	t.Helper()
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/project", strings.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
+	req := newBindRequest(body)
 	if secret != "" {
-		ts, sig, err := bindauth.NewSigner(secret).Sign([]byte(body), at)
+		ts, sig, err := bindauth.NewSigner(secret).Sign(bindRequestFor(req), []byte(body), at)
 		if err != nil {
 			t.Fatalf("failed to sign test bind request: %v", err)
 		}
@@ -770,6 +928,31 @@ func postSignedBind(t *testing.T, h http.Handler, body, secret string, at time.T
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	return w
+}
+
+// newBindRequest builds an unsigned bind request routed the way the Sandbox
+// Router routes one: by the X-Sandbox-* headers. The agent refuses a bind that
+// arrives without X-Sandbox-ID, because a subdomain-routed request's signature
+// would cover an empty ID and stay re-aimable at any other sandbox.
+func newBindRequest(body string) *http.Request {
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/project", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Sandbox-ID", testSandboxID)
+	req.Header.Set("X-Sandbox-Namespace", "default")
+	req.Header.Set("X-Sandbox-Port", "5000")
+	return req
+}
+
+// bindRequestFor mirrors the routing fields the agent verifies against, so a
+// test signs exactly what the request carries.
+func bindRequestFor(req *http.Request) bindauth.Request {
+	return bindauth.Request{
+		Method:    req.Method,
+		Path:      req.URL.Path,
+		SandboxID: req.Header.Get("X-Sandbox-ID"),
+		Namespace: req.Header.Get("X-Sandbox-Namespace"),
+		Port:      req.Header.Get("X-Sandbox-Port"),
+	}
 }
 
 func get(t *testing.T, h http.Handler, path string) *httptest.ResponseRecorder {

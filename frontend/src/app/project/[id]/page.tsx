@@ -53,6 +53,14 @@ export default function ProjectWorkspace() {
   const [workspaceState, setWorkspaceState] = useState<"pending" | "ready" | "failed">("pending");
   const [workspaceError, setWorkspaceError] = useState("");
 
+  // Bumping retryNonce re-runs the session effect, which restarts the workspace
+  // poll (and the heartbeat the terminal-failure path stopped). It is how the
+  // Retry button gets back to polling without reloading the page — a reload only
+  // resumes the cached session, which does not reissue the bind and so lands
+  // straight back on the same terminal failure.
+  const [retryNonce, setRetryNonce] = useState(0);
+  const [retrying, setRetrying] = useState(false);
+
   // Files state
   const [files, setFiles] = useState<FileItem[]>([]);
   const [activeFile, setActiveFile] = useState<string | null>(null);
@@ -209,6 +217,51 @@ export default function ProjectWorkspace() {
     }
   };
 
+  // retryWorkspace asks the primary backend to reissue the signed bind to the
+  // sandbox this session already holds.
+  //
+  // Reloading the page cannot do this. A reload resumes the cached session, which
+  // only flips the sandbox's operating mode; the sandbox keeps its project
+  // reservation after a failed bootstrap on purpose, and only a repeat bind for
+  // that same project re-enters its retry path. Only the backend can send that
+  // bind, because it is HMAC-signed with a secret the browser must never see.
+  const retryWorkspace = async () => {
+    const token = localStorage.getItem("amiable_token");
+    if (!token || !session) return;
+
+    setRetrying(true);
+    setWorkspaceError("");
+    setSandboxStatus("Retrying workspace setup...");
+    try {
+      const response = await fetch(`${apiUrl}/api/sessions/retry-workspace`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "X-Auth-Token": token,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ session_id: session.sessionId }),
+      });
+
+      if (!response.ok) {
+        const detail = await response.json().catch(() => ({}));
+        throw new Error(detail.error || "The sandbox could not be asked to retry.");
+      }
+
+      // Bootstrap has restarted on the same sandbox. Go back to polling; the
+      // effect re-runs and reinstates the heartbeat the failure path stopped.
+      setWorkspaceState("pending");
+      setSandboxStatus("Preparing workspace...");
+      setRetryNonce((n) => n + 1);
+    } catch (err: any) {
+      setWorkspaceState("failed");
+      setWorkspaceError(err.message || "The sandbox could not be asked to retry.");
+      setSandboxStatus("Workspace setup failed");
+    } finally {
+      setRetrying(false);
+    }
+  };
+
   // 2. Start heartbeat, WebSockets, and fetch files when session is ready
   useEffect(() => {
     if (!session) return;
@@ -301,7 +354,9 @@ export default function ProjectWorkspace() {
       if (workspacePoll) clearInterval(workspacePoll);
       if (wsRef.current) wsRef.current.close();
     };
-  }, [session]);
+    // retryNonce is a dependency so a workspace retry re-runs this effect,
+    // restarting both the poll and the heartbeat the failure path cleared.
+  }, [session, retryNonce]);
 
   const slogDebug = (logStr: string) => {
     console.log(`[Amiable WS] ${logStr}`);
@@ -648,8 +703,11 @@ export default function ProjectWorkspace() {
                   <>
                     <span style={{ color: "#fca5a5", fontWeight: 600 }}>Workspace setup failed</span>
                     <span style={{ maxWidth: "420px", wordBreak: "break-word" }}>{workspaceError}</span>
-                    <button className="btn-secondary" onClick={() => window.location.reload()}>
-                      Retry
+                    {/* Reissues the signed bind to the SAME sandbox, which is the
+                        only thing that restarts a failed bootstrap. A page reload
+                        would just resume the cached session and land back here. */}
+                    <button className="btn-secondary" disabled={retrying} onClick={() => void retryWorkspace()}>
+                      {retrying ? "Retrying..." : "Retry workspace setup"}
                     </button>
                   </>
                 ) : session ? (
