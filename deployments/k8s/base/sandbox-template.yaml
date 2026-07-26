@@ -6,9 +6,17 @@ metadata:
 spec:
   # Automatically generate NetworkPolicies restricting ingress traffic only to the Sandbox Router
   networkPolicyManagement: Managed
-  # Allow the claims to inject specific environment variables (like tenant IDs or API keys)
+  # Claims MAY inject environment variables, but Amiable's own claims deliberately
+  # do not. In agent-sandbox v0.5.0 a SandboxClaim carrying spec.env (or
+  # spec.volumeClaimTemplates) makes the controller bypass warm-pool adoption and
+  # cold-create a Sandbox, which also provisions a brand new PVC per claim. The
+  # project ID is therefore handed to an adopted warm sandbox at claim time over
+  # HTTP (POST /api/v1/project), not through env injection. Keep Amiable's claims
+  # free of both fields; this policy only stays Allowed for ad-hoc/manual
+  # cold-start claims.
   envVarsInjectionPolicy: Allowed
-  # Allow the claims to specify or override volume structures
+  # Same caveat as above: a claim that overrides volumes also opts out of warm
+  # pool adoption. Amiable's claims never set volumeClaimTemplates.
   volumeClaimTemplatesPolicy: Allowed
   # Automatically generate a headless Service for each Sandbox pod (important for DNS-based routing)
   service: true
@@ -47,20 +55,27 @@ spec:
           volumeMounts:
             - name: workspace
               mountPath: /workspace
-          # /healthz and /readyz return 503 until the agent has finished
-          # bootstrapping (S3 rehydrate / vite scaffold / npm install) and the
-          # Vite dev server is up. Without this probe the pod is marked Ready as
-          # soon as it starts, and the Sandbox Router forwards preview traffic
-          # to a sandbox with nothing listening on 3000 (surfaces as a 502).
-          # failureThreshold x periodSeconds must exceed the worst-case
-          # bootstrap, which the agent caps at 5 minutes (60 x 5s = 300s).
+          # /readyz reports 200 as soon as the agent's HTTP server is listening.
+          # It deliberately does NOT wait for a workspace bootstrap: a warm-pool
+          # Sandbox has no project yet, and a SandboxClaim can only adopt a pool
+          # member that is already Ready. Gating pod readiness on a bootstrapped
+          # workspace would leave the pool with zero ready replicas forever and
+          # force a cold start (plus a brand new block-storage volume) for every
+          # project.
+          #
+          # Workspace serviceability is a separate signal: /workspacez returns
+          # 503 until the bound project's workspace has been rehydrated or
+          # scaffolded and the Vite dev server is up, and every workspace-backed
+          # endpoint (files, conversation) answers 503 with Retry-After until
+          # then, so the Sandbox Router still cannot serve a half-bootstrapped
+          # workspace.
           readinessProbe:
             httpGet:
               path: /readyz
               port: 5000
             initialDelaySeconds: 5
             periodSeconds: 5
-            failureThreshold: 60
+            failureThreshold: 6
           # Liveness only checks that the HTTP server itself is answering, so a
           # slow or failed bootstrap does not crash-loop the pod (a failed
           # bootstrap keeps the sandbox NOT READY and inspectable instead).

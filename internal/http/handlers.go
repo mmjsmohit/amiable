@@ -33,14 +33,50 @@ type Session struct {
 	Status        string    `json:"status"` // "running", "suspended"
 }
 
+// claimedSandbox is the part of an attached agent-sandbox handle that session
+// provisioning reads.
+type claimedSandbox interface {
+	SandboxName() string
+	ClaimName() string
+}
+
+// sandboxAttacher is the subset of the agent-sandbox SDK client used to attach
+// to a claimed sandbox and to release a claim again. Keeping it behind an
+// interface lets the claim-cleanup contract be unit tested without a cluster.
+type sandboxAttacher interface {
+	GetSandbox(ctx context.Context, claimName, namespace string) (claimedSandbox, error)
+	DeleteSandbox(ctx context.Context, claimName, namespace string) error
+}
+
+// sdkAttacher adapts *sandbox.Client to sandboxAttacher.
+type sdkAttacher struct {
+	client *sandbox.Client
+}
+
+func (a sdkAttacher) GetSandbox(ctx context.Context, claimName, namespace string) (claimedSandbox, error) {
+	sb, err := a.client.GetSandbox(ctx, claimName, namespace)
+	if err != nil {
+		return nil, err
+	}
+	return sb, nil
+}
+
+func (a sdkAttacher) DeleteSandbox(ctx context.Context, claimName, namespace string) error {
+	return a.client.DeleteSandbox(ctx, claimName, namespace)
+}
+
 type Handlers struct {
-	store         *database.Store
-	config        *config.Config
-	k8sClient     client.Client
-	sandboxClient *sandbox.Client
-	s3Client      *s3.Client
-	sessions      map[string]*Session
-	sessionsMu    sync.RWMutex
+	store      *database.Store
+	config     *config.Config
+	k8sClient  client.Client
+	attacher   sandboxAttacher
+	s3Client   *s3.Client
+	sessions   map[string]*Session
+	sessionsMu sync.RWMutex
+
+	// bindClient issues the project-bind call to a claimed sandbox through the
+	// Sandbox Router. Nil means "use a default client"; tests override it.
+	bindClient *http.Client
 }
 
 func NewHandlers(
@@ -50,14 +86,19 @@ func NewHandlers(
 	sandboxClient *sandbox.Client,
 	s3Client *s3.Client,
 ) *Handlers {
-	return &Handlers{
-		store:         store,
-		config:        cfg,
-		k8sClient:     k8sClient,
-		sandboxClient: sandboxClient,
-		s3Client:      s3Client,
-		sessions:      make(map[string]*Session),
+	h := &Handlers{
+		store:     store,
+		config:    cfg,
+		k8sClient: k8sClient,
+		s3Client:  s3Client,
+		sessions:  make(map[string]*Session),
 	}
+	// A nil SDK client means sandbox provisioning is disabled (local mode), so
+	// leave the interface nil rather than wrapping a typed nil.
+	if sandboxClient != nil {
+		h.attacher = sdkAttacher{client: sandboxClient}
+	}
+	return h
 }
 
 func (h *Handlers) SignUp(w http.ResponseWriter, r *http.Request) {
@@ -176,7 +217,7 @@ func (h *Handlers) CreateProject(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 2. Claim a sandbox from the warm pool and create session mapping if client exists
-	if h.sandboxClient != nil {
+	if h.attacher != nil {
 		session, err := h.provisionSession(r.Context(), project.ID)
 		if err != nil {
 			slog.Error("failed to provision sandbox", "projectId", project.ID, "error", err)
@@ -238,7 +279,7 @@ func (h *Handlers) CreateSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if h.sandboxClient == nil {
+	if h.attacher == nil {
 		http.Error(w, `{"error":"sandbox client not initialized"}`, http.StatusInternalServerError)
 		return
 	}
@@ -375,25 +416,40 @@ func writeJSONError(w http.ResponseWriter, status int, msg string) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
 }
 
-// provisionSession claims a sandbox from the warm pool with PROJECT_ID
-// injected, registers the resulting session, and returns it. If the sandbox
-// handle cannot be obtained, the orphaned claim is cleaned up best-effort.
+// provisionSession claims a sandbox from the warm pool, hands it the project ID
+// over HTTP, registers the resulting session, and returns it. If either the
+// sandbox handle cannot be obtained or the project cannot be bound, the
+// orphaned claim is cleaned up best-effort so it does not leak.
+//
+// It deliberately does not wait for the sandbox's workspace bootstrap (S3
+// rehydrate / npm install / Vite), which can take minutes: the bind call only
+// starts it. Callers get a session immediately and the frontend polls the
+// sandbox until it can serve files and previews.
 func (h *Handlers) provisionSession(ctx context.Context, projectID string) (*Session, error) {
-	if h.sandboxClient == nil {
+	if h.attacher == nil {
 		return nil, fmt.Errorf("sandbox client is not initialized")
 	}
 
-	claimName, err := h.claimSandboxWithEnv(ctx, projectID)
+	claimName, err := h.claimSandbox(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	sb, err := h.sandboxClient.GetSandbox(ctx, claimName, h.config.Namespace)
+	sb, err := h.attacher.GetSandbox(ctx, claimName, h.config.Namespace)
 	if err != nil {
 		slog.Error("failed to get sandbox handle, cleaning up orphaned claim", "claim", claimName, "error", err)
 		// Best-effort cleanup: delete the orphaned claim so it doesn't leak.
-		_ = h.sandboxClient.DeleteSandbox(ctx, claimName, h.config.Namespace)
+		_ = h.attacher.DeleteSandbox(ctx, claimName, h.config.Namespace)
 		return nil, fmt.Errorf("failed to get sandbox handle: %w", err)
+	}
+
+	if err := h.bindProjectToSandbox(ctx, sb.SandboxName(), projectID); err != nil {
+		slog.Error("failed to bind project to sandbox, cleaning up claim",
+			"claim", claimName, "sandbox", sb.SandboxName(), "projectId", projectID, "error", err)
+		// Same leak-avoidance contract as above: an unbound sandbox is useless,
+		// so release the claim instead of holding a warm pool member hostage.
+		_ = h.attacher.DeleteSandbox(ctx, claimName, h.config.Namespace)
+		return nil, err
 	}
 
 	session := &Session{
@@ -413,10 +469,16 @@ func (h *Handlers) provisionSession(ctx context.Context, projectID string) (*Ses
 	return session, nil
 }
 
-// claimSandboxWithEnv creates a SandboxClaim with the PROJECT_ID environment
-// variable injected so the Secondary Backend can scope S3 backups and
-// conversation history to the correct project.
-func (h *Handlers) claimSandboxWithEnv(ctx context.Context, projectID string) (string, error) {
+// claimSandbox creates a bare SandboxClaim against the warm pool.
+//
+// The claim carries NO Env and NO VolumeClaimTemplates on purpose. In
+// agent-sandbox v0.5.0 the SandboxClaim controller treats either of those as
+// "custom configuration" and bypasses warm-pool adoption entirely, cold-creating
+// a fresh Sandbox — which also provisions a brand new PVC per project. That made
+// the warm pool dead code and every project creation depend on a new block
+// storage volume being available. The project ID is therefore delivered to the
+// adopted sandbox afterwards, over HTTP (see bindProjectToSandbox).
+func (h *Handlers) claimSandbox(ctx context.Context) (string, error) {
 	if h.k8sClient == nil {
 		return "", fmt.Errorf("k8sClient is not initialized")
 	}
@@ -430,9 +492,6 @@ func (h *Handlers) claimSandboxWithEnv(ctx context.Context, projectID string) (s
 			WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{
 				Name: h.config.WarmpoolName,
 			},
-			Env: []extensionsv1beta1.EnvVar{
-				{Name: "PROJECT_ID", Value: projectID},
-			},
 		},
 	}
 
@@ -440,7 +499,7 @@ func (h *Handlers) claimSandboxWithEnv(ctx context.Context, projectID string) (s
 		return "", fmt.Errorf("failed to create SandboxClaim: %w", err)
 	}
 
-	slog.Info("SandboxClaim created with PROJECT_ID", "claim", claim.Name, "projectId", projectID)
+	slog.Info("SandboxClaim created for warm pool adoption", "claim", claim.Name)
 	return claim.Name, nil
 }
 
@@ -514,7 +573,7 @@ func (h *Handlers) DeleteProject(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 2. Find and terminate any active sandbox session associated with this project ID
-	if h.sandboxClient != nil {
+	if h.attacher != nil {
 		h.sessionsMu.Lock()
 		var sessionToClean *Session
 		var sessionKey string

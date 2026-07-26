@@ -42,6 +42,19 @@ NEXT_PUBLIC_ROUTER_DOMAIN=localhost npm run dev -- -p 3001
 
 Open `http://localhost:3001`.
 
+`PROJECT_ID` above is the local/dev shortcut: it binds the secondary backend to a
+project at startup and bootstraps its workspace immediately. In Kubernetes the
+sandbox instead starts *unbound* as a warm-pool member and is told its project by
+the primary backend after its claim adopts it:
+
+```bash
+curl -X POST http://localhost:5000/api/v1/project \
+  -H 'Content-Type: application/json' \
+  -d '{"project_id":"local-test-project"}'   # 202, bootstrap runs in background
+curl http://localhost:5000/readyz            # 200 as soon as the server listens
+curl http://localhost:5000/workspacez        # 503 until the workspace is serviceable
+```
+
 For hybrid development, install agent-sandbox v0.5.0, create
 `default/amiable-secrets`, and deploy the base manifests:
 

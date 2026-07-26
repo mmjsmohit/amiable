@@ -188,8 +188,22 @@ export default function ProjectWorkspace() {
       });
     }, 30000);
 
-    // Initial files load
-    fetchFiles();
+    // Initial files load. A claimed sandbox is Ready as soon as its agent API is
+    // listening; its workspace is bootstrapped afterwards (S3 rehydrate / npm
+    // install / Vite), during which /api/v1/files answers 503. Poll until the
+    // workspace is serviceable instead of leaving an empty file tree.
+    let workspacePoll: ReturnType<typeof setInterval> | undefined;
+    const loadFilesWhenReady = async () => {
+      if (await fetchFiles()) return;
+      setSandboxStatus("Preparing workspace...");
+      workspacePoll = setInterval(async () => {
+        if (await fetchFiles()) {
+          if (workspacePoll) clearInterval(workspacePoll);
+          setSandboxStatus("Sandbox ready");
+        }
+      }, 5000);
+    };
+    loadFilesWhenReady();
 
     // WebSocket connection
     const wsUrl = isLocal ? "ws://localhost:5000/api/v1/ws" : `ws://${session.sandboxId}.5000.${routerDomain}/api/v1/ws`;
@@ -212,6 +226,7 @@ export default function ProjectWorkspace() {
 
     return () => {
       clearInterval(heartbeatInterval);
+      if (workspacePoll) clearInterval(workspacePoll);
       if (wsRef.current) wsRef.current.close();
     };
   }, [session]);
@@ -254,16 +269,21 @@ export default function ProjectWorkspace() {
     setTerminalOutput((prev) => prev + text);
   };
 
-  const fetchFiles = async () => {
-    if (!sandboxApiUrl) return;
+  // fetchFiles loads the file tree, returning whether the sandbox workspace was
+  // serviceable (a 503 means it is still bootstrapping, so callers may retry).
+  const fetchFiles = async (): Promise<boolean> => {
+    if (!sandboxApiUrl) return false;
     try {
       const response = await fetch(`${sandboxApiUrl}/api/v1/files`);
       if (response.ok) {
         const data = await response.json();
         setFiles(data || []);
+        return true;
       }
+      return false;
     } catch (err) {
       console.error("Failed to fetch files", err);
+      return false;
     }
   };
 

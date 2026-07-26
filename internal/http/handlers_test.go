@@ -22,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
+	extensionsv1beta1 "sigs.k8s.io/agent-sandbox/extensions/api/v1beta1"
 	clientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
@@ -170,6 +171,9 @@ func setupTest(t *testing.T) (*Handlers, *mockDBTX, string, http.Handler) {
 
 	scheme := runtime.NewScheme()
 	_ = sandboxv1beta1.AddToScheme(scheme)
+	// SandboxClaim lives in the extensions group; without it the fake client
+	// cannot create the claims provisioning relies on.
+	_ = extensionsv1beta1.AddToScheme(scheme)
 	k8sClient := clientfake.NewClientBuilder().WithScheme(scheme).Build()
 
 	handlers := NewHandlers(store, cfg, k8sClient, nil, nil)

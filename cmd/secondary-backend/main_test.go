@@ -8,10 +8,11 @@ import (
 	"testing"
 )
 
-// TestWriteReadiness covers the readiness gate behind /healthz and /readyz.
-// Before this existed, /healthz answered 200 unconditionally and the Sandbox
-// Router happily forwarded preview traffic to a pod whose Vite dev server was
-// not listening yet.
+// TestWriteReadiness covers the workspace-readiness gate behind /workspacez.
+// Pod-level readiness (/healthz, /readyz) deliberately ignores this signal so a
+// warm, unbound sandbox can still become Ready and be adopted by a claim; this
+// gate is what keeps the Sandbox Router from forwarding preview traffic to a
+// workspace whose Vite dev server is not listening yet.
 func TestWriteReadiness(t *testing.T) {
 	tests := []struct {
 		name           string
@@ -53,21 +54,18 @@ func TestWriteReadiness(t *testing.T) {
 	}
 }
 
-// TestReadinessFlagTransition asserts the endpoints observe the atomic flag, so
-// a handler registered before bootstrap finishes still flips to 200 afterwards
-// (the flag is read per request, not captured at registration time).
+// TestReadinessFlagTransition asserts the endpoint observes the flag per
+// request, so a handler registered before bootstrap finishes still flips to 200
+// afterwards (the flag is read per request, not captured at registration time).
 func TestReadinessFlagTransition(t *testing.T) {
 	var ready atomic.Bool
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		writeReadiness(w, ready.Load())
-	})
-	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /workspacez", func(w http.ResponseWriter, r *http.Request) {
 		writeReadiness(w, ready.Load())
 	})
 
-	for _, path := range []string{"/healthz", "/readyz"} {
+	for _, path := range []string{"/workspacez"} {
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
 		if rec.Code != http.StatusServiceUnavailable {
@@ -77,7 +75,7 @@ func TestReadinessFlagTransition(t *testing.T) {
 
 	ready.Store(true)
 
-	for _, path := range []string{"/healthz", "/readyz"} {
+	for _, path := range []string{"/workspacez"} {
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
 		if rec.Code != http.StatusOK {
