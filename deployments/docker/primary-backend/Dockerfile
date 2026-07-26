@@ -13,6 +13,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && adduser --disabled-password --gecos "" amiable
 WORKDIR /
 COPY --from=builder /app/primary-backend /primary-backend
+COPY --from=builder /app/internal/database/migrations /migrations
 COPY deployments/docker/primary-backend/entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 
