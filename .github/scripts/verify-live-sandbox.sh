@@ -25,7 +25,7 @@ sandbox=$(kubectl get sandboxclaim "$claim" -n default -o jsonpath='{.status.san
 printf '%s\n' "${warm_names[@]}" | grep -Fxq "$sandbox" || { printf 'Claim cold-started instead of adopting a pre-existing warm Sandbox.\n' >&2; exit 1; }
 claim_uid=$(kubectl get sandboxclaim "$claim" -n default -o jsonpath='{.metadata.uid}')
 adopted=$(kubectl get sandbox "$sandbox" -n default -o json)
-jq -e --arg uid "$claim_uid" --arg name "$claim" --arg pool_uid "$pool_uid" 'any(.metadata.ownerReferences[]?;.kind=="SandboxClaim" and .uid==$uid and .name==$name) and all(.metadata.ownerReferences[]?;not(.kind=="SandboxWarmPool" and .uid==$pool_uid))' <<<"$adopted" >/dev/null || { printf 'Warm Sandbox ownership did not transfer to the SandboxClaim.\n' >&2; exit 1; }
+jq -e --arg uid "$claim_uid" --arg name "$claim" --arg pool_uid "$pool_uid" 'any(.metadata.ownerReferences[]?;.kind=="SandboxClaim" and .uid==$uid and .name==$name) and all(.metadata.ownerReferences[]?;(.kind!="SandboxWarmPool" or .uid!=$pool_uid))' <<<"$adopted" >/dev/null || { printf 'Warm Sandbox ownership did not transfer to the SandboxClaim.\n' >&2; exit 1; }
 kubectl wait sandbox "$sandbox" -n default --for=condition=Ready --timeout=10m
 curl --fail --silent --show-error "https://$sandbox.5000.$ROUTER_DOMAIN/api/v1/status" >/dev/null
 # This endpoint is a broadcast stream and intentionally does not echo client

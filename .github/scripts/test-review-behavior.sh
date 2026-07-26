@@ -240,7 +240,7 @@ grep -q 'FORCE_ROTATE_ALL=true FORCE_ROTATE_NAMES_FILE=' .github/scripts/deploy-
 if grep -q '^  env:' .github/scripts/verify-live-sandbox.sh; then exit 1; fi
 grep -q 'warm_names' .github/scripts/verify-live-sandbox.sh
 grep -q 'kind=="SandboxClaim"' .github/scripts/verify-live-sandbox.sh
-grep -q 'kind=="SandboxWarmPool"' .github/scripts/verify-live-sandbox.sh
+grep -q 'kind!="SandboxWarmPool"' .github/scripts/verify-live-sandbox.sh
 grep -q 'trap cleanup EXIT' .github/scripts/verify-live-sandbox.sh
 cat >"$tmp/rollback-fails" <<'EOF'
 #!/usr/bin/env bash
